@@ -375,6 +375,211 @@ def split_qkv_rmsnorm_rope_kernel(
 kernels = {}
 
 
+def _choose_t_blk(batch_size: int, nkv: int, num_vectorcore: int) -> int:
+    for tb in (8, 4, 2):
+        if triton.cdiv(batch_size, tb) * nkv >= num_vectorcore:
+            return tb
+    return 1
+
+
+@triton.jit(do_not_specialize=["T"])
+def _split_qkv_rmsnorm_rope_fast_kernel(
+    IN_ptr,
+    SIN_ptr,
+    COS_ptr,
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    QW_ptr,
+    QB_ptr,
+    KW_ptr,
+    KB_ptr,
+    T,
+    NQ: tl.constexpr,
+    NKV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
+    PASS_DIM_BLK: tl.constexpr,
+    HAS_PASS: tl.constexpr,
+    NORMS: tl.constexpr,
+    BIAS: tl.constexpr,
+    EPS: tl.constexpr,
+    T_BLK: tl.constexpr,
+):
+    """Single-pass 2D-vectorized split QKV + RMSNorm + NeoX RoPE without UB slice ops."""
+    pid = tl.program_id(0)
+    n_progs = tl.num_programs(0)
+    GQA: tl.constexpr = NQ // NKV
+    Q_DIM: tl.constexpr = NQ * HEAD_DIM
+    KV_DIM: tl.constexpr = NKV * HEAD_DIM
+    TOTAL_DIM: tl.constexpr = Q_DIM + 2 * KV_DIM
+
+    offs_t = tl.arange(0, T_BLK)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_hr = tl.arange(0, HALF_ROPE)
+    if HAS_PASS:
+        offs_pass = ROPE_DIM + tl.arange(0, PASS_DIM_BLK)
+
+    if NORMS:
+        qw_r0 = tl.load(QW_ptr + offs_hr).to(tl.float32)[None, :]
+        qw_r1 = tl.load(QW_ptr + HALF_ROPE + offs_hr).to(tl.float32)[None, :]
+        kw_r0 = tl.load(KW_ptr + offs_hr).to(tl.float32)[None, :]
+        kw_r1 = tl.load(KW_ptr + HALF_ROPE + offs_hr).to(tl.float32)[None, :]
+        if HAS_PASS:
+            qw_p = tl.load(QW_ptr + offs_pass).to(tl.float32)[None, :]
+            kw_p = tl.load(KW_ptr + offs_pass).to(tl.float32)[None, :]
+        if BIAS:
+            qb_r0 = tl.load(QB_ptr + offs_hr).to(tl.float32)[None, :]
+            qb_r1 = tl.load(QB_ptr + HALF_ROPE + offs_hr).to(tl.float32)[None, :]
+            kb_r0 = tl.load(KB_ptr + offs_hr).to(tl.float32)[None, :]
+            kb_r1 = tl.load(KB_ptr + HALF_ROPE + offs_hr).to(tl.float32)[None, :]
+            if HAS_PASS:
+                qb_p = tl.load(QB_ptr + offs_pass).to(tl.float32)[None, :]
+                kb_p = tl.load(KB_ptr + offs_pass).to(tl.float32)[None, :]
+
+    n_tb = (T + T_BLK - 1) // T_BLK
+    total_tasks = n_tb * NKV
+    for task in range(pid, total_tasks, n_progs):
+        tb = task // NKV
+        kv_h = task - tb * NKV
+        rows = tb * T_BLK + offs_t
+        m_t = rows < T
+        m_td = m_t[:, None]
+
+        sin0 = tl.load(
+            SIN_ptr + rows[:, None] * ROPE_DIM + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+        sin1 = tl.load(
+            SIN_ptr + rows[:, None] * ROPE_DIM + HALF_ROPE + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+        cos0 = tl.load(
+            COS_ptr + rows[:, None] * ROPE_DIM + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+        cos1 = tl.load(
+            COS_ptr + rows[:, None] * ROPE_DIM + HALF_ROPE + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+
+        in_base = rows[:, None] * TOTAL_DIM
+        q_out_base = rows[:, None] * Q_DIM
+        kv_out_base = rows[:, None] * KV_DIM
+
+        for g in range(GQA):
+            h = kv_h * GQA + g
+            q_in = IN_ptr + in_base + h * HEAD_DIM
+            q_out = Q_ptr + q_out_base + h * HEAD_DIM
+
+            x1 = tl.load(q_in + offs_hr[None, :], mask=m_td, other=0.0).to(tl.float32)
+            x2 = tl.load(q_in + HALF_ROPE + offs_hr[None, :], mask=m_td, other=0.0).to(
+                tl.float32
+            )
+            if HAS_PASS:
+                xp = tl.load(q_in + offs_pass[None, :], mask=m_td, other=0.0).to(
+                    tl.float32
+                )
+            if NORMS:
+                sq = tl.sum(x1 * x1, axis=1, keep_dims=True) + tl.sum(
+                    x2 * x2, axis=1, keep_dims=True
+                )
+                if HAS_PASS:
+                    sq = sq + tl.sum(xp * xp, axis=1, keep_dims=True)
+                rstd = tl.rsqrt(sq * (1.0 / HEAD_DIM) + EPS)
+                nx1 = x1 * rstd * qw_r0
+                nx2 = x2 * rstd * qw_r1
+                if BIAS:
+                    nx1 = nx1 + qb_r0
+                    nx2 = nx2 + qb_r1
+                if HAS_PASS:
+                    nxp = xp * rstd * qw_p
+                    if BIAS:
+                        nxp = nxp + qb_p
+            else:
+                nx1 = x1
+                nx2 = x2
+                if HAS_PASS:
+                    nxp = xp
+            tl.store(
+                q_out + offs_hr[None, :],
+                (nx1 * cos0 - nx2 * sin0).to(Q_ptr.dtype.element_ty),
+                mask=m_td,
+            )
+            tl.store(
+                q_out + HALF_ROPE + offs_hr[None, :],
+                (nx2 * cos1 + nx1 * sin1).to(Q_ptr.dtype.element_ty),
+                mask=m_td,
+            )
+            if HAS_PASS:
+                tl.store(
+                    q_out + offs_pass[None, :],
+                    nxp.to(Q_ptr.dtype.element_ty),
+                    mask=m_td,
+                )
+
+        k_in = IN_ptr + in_base + Q_DIM + kv_h * HEAD_DIM
+        k_out = K_ptr + kv_out_base + kv_h * HEAD_DIM
+        kx1 = tl.load(k_in + offs_hr[None, :], mask=m_td, other=0.0).to(tl.float32)
+        kx2 = tl.load(k_in + HALF_ROPE + offs_hr[None, :], mask=m_td, other=0.0).to(
+            tl.float32
+        )
+        if HAS_PASS:
+            kxp = tl.load(k_in + offs_pass[None, :], mask=m_td, other=0.0).to(
+                tl.float32
+            )
+        if NORMS:
+            ksq = tl.sum(kx1 * kx1, axis=1, keep_dims=True) + tl.sum(
+                kx2 * kx2, axis=1, keep_dims=True
+            )
+            if HAS_PASS:
+                ksq = ksq + tl.sum(kxp * kxp, axis=1, keep_dims=True)
+            krstd = tl.rsqrt(ksq * (1.0 / HEAD_DIM) + EPS)
+            nkx1 = kx1 * krstd * kw_r0
+            nkx2 = kx2 * krstd * kw_r1
+            if BIAS:
+                nkx1 = nkx1 + kb_r0
+                nkx2 = nkx2 + kb_r1
+            if HAS_PASS:
+                nkxp = kxp * krstd * kw_p
+                if BIAS:
+                    nkxp = nkxp + kb_p
+        else:
+            nkx1 = kx1
+            nkx2 = kx2
+            if HAS_PASS:
+                nkxp = kxp
+        tl.store(
+            k_out + offs_hr[None, :],
+            (nkx1 * cos0 - nkx2 * sin0).to(K_ptr.dtype.element_ty),
+            mask=m_td,
+        )
+        tl.store(
+            k_out + HALF_ROPE + offs_hr[None, :],
+            (nkx2 * cos1 + nkx1 * sin1).to(K_ptr.dtype.element_ty),
+            mask=m_td,
+        )
+        if HAS_PASS:
+            tl.store(
+                k_out + offs_pass[None, :],
+                nkxp.to(K_ptr.dtype.element_ty),
+                mask=m_td,
+            )
+
+        v_in = IN_ptr + in_base + Q_DIM + KV_DIM + kv_h * HEAD_DIM
+        v_out = V_ptr + kv_out_base + kv_h * HEAD_DIM
+        tl.store(
+            v_out + offs_d[None, :],
+            tl.load(v_in + offs_d[None, :], mask=m_td, other=0.0),
+            mask=m_td,
+        )
+
+
 def split_qkv_rmsnorm_rope(
     input,
     sin,
@@ -425,11 +630,54 @@ def split_qkv_rmsnorm_rope(
     v_output = torch.empty(
         batch_size, kv_hidden_size, device=input.device, dtype=input.dtype
     )
-    n_cols = kv_hidden_size // KV_BLOCK_SIZE
-    n_rows = (num_vectorcore + n_cols - 1) // n_cols
     BIAS = q_bias is not None
     NORMS = eps is not None
     rope_dim = sin.shape[-1]
+    half_rope = rope_dim // 2
+    pass_dim = head_dim - rope_dim
+    if (
+        is_neox_style
+        and input.is_contiguous()
+        and sin.is_contiguous()
+        and cos.is_contiguous()
+        and head_dim <= 256
+        and (head_dim & (head_dim - 1)) == 0
+        and (half_rope & (half_rope - 1)) == 0
+        and half_rope >= 16
+        and (pass_dim == 0 or pass_dim % 32 == 0)
+    ):
+        nq = q_hidden_size // head_dim
+        nkv = kv_hidden_size // head_dim
+        t_blk = _choose_t_blk(batch_size, nkv, num_vectorcore)
+        n_tasks = triton.cdiv(batch_size, t_blk) * nkv
+        _split_qkv_rmsnorm_rope_fast_kernel[(min(num_vectorcore, n_tasks),)](
+            input,
+            sin,
+            cos,
+            q_output,
+            k_output,
+            v_output,
+            q_weight,
+            q_bias,
+            k_weight,
+            k_bias,
+            batch_size,
+            NQ=nq,
+            NKV=nkv,
+            HEAD_DIM=head_dim,
+            ROPE_DIM=rope_dim,
+            HALF_ROPE=half_rope,
+            PASS_DIM_BLK=max(1, pass_dim),
+            HAS_PASS=(pass_dim > 0),
+            NORMS=NORMS,
+            BIAS=BIAS,
+            EPS=eps if NORMS else 0.0,
+            T_BLK=t_blk,
+        )
+        return q_output, k_output, v_output
+
+    n_cols = kv_hidden_size // KV_BLOCK_SIZE
+    n_rows = (num_vectorcore + n_cols - 1) // n_cols
     split_qkv_rmsnorm_rope_kernel[(n_rows, n_cols, 1)](
         input,
         sin,
@@ -452,8 +700,8 @@ def split_qkv_rmsnorm_rope(
         NORMS,
         head_dim,
         rope_dim,
-        rope_dim // 2,
-        head_dim - rope_dim,
+        half_rope,
+        pass_dim,
         DO_PARTIAL=(head_dim != rope_dim),
         DO_HALF=is_neox_style,
     )
@@ -706,6 +954,172 @@ def split_qkvgate_gemma_rmsnorm_rope_kernel(
 kernels = {}
 
 
+@triton.jit(do_not_specialize=["T"])
+def _split_qkvgate_gemma_rmsnorm_rope_fast_kernel(
+    IN_ptr,
+    SIN_ptr,
+    COS_ptr,
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    GATE_ptr,
+    QW_ptr,
+    KW_ptr,
+    T,
+    NQ: tl.constexpr,
+    NKV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    HALF_ROPE: tl.constexpr,
+    PASS_DIM_BLK: tl.constexpr,
+    HAS_PASS: tl.constexpr,
+    EPS: tl.constexpr,
+    T_BLK: tl.constexpr,
+):
+    """Single-pass 2D-vectorized split Q/gate/K/V + GemmaRMSNorm + RoPE without slice ops."""
+    pid = tl.program_id(0)
+    n_progs = tl.num_programs(0)
+    GQA: tl.constexpr = NQ // NKV
+    Q_DIM: tl.constexpr = NQ * HEAD_DIM
+    KV_DIM: tl.constexpr = NKV * HEAD_DIM
+    TOTAL_DIM: tl.constexpr = 2 * Q_DIM + 2 * KV_DIM
+
+    offs_t = tl.arange(0, T_BLK)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_hr = tl.arange(0, HALF_ROPE)
+    if HAS_PASS:
+        offs_pass = ROPE_DIM + tl.arange(0, PASS_DIM_BLK)
+
+    qw_r0 = (tl.load(QW_ptr + offs_hr).to(tl.float32) + 1.0)[None, :]
+    qw_r1 = (tl.load(QW_ptr + HALF_ROPE + offs_hr).to(tl.float32) + 1.0)[None, :]
+    kw_r0 = (tl.load(KW_ptr + offs_hr).to(tl.float32) + 1.0)[None, :]
+    kw_r1 = (tl.load(KW_ptr + HALF_ROPE + offs_hr).to(tl.float32) + 1.0)[None, :]
+    if HAS_PASS:
+        qw_p = (tl.load(QW_ptr + offs_pass).to(tl.float32) + 1.0)[None, :]
+        kw_p = (tl.load(KW_ptr + offs_pass).to(tl.float32) + 1.0)[None, :]
+
+    n_tb = (T + T_BLK - 1) // T_BLK
+    total_tasks = n_tb * NKV
+    for task in range(pid, total_tasks, n_progs):
+        tb = task // NKV
+        kv_h = task - tb * NKV
+        rows = tb * T_BLK + offs_t
+        m_t = rows < T
+        m_td = m_t[:, None]
+
+        sin0 = tl.load(
+            SIN_ptr + rows[:, None] * ROPE_DIM + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+        sin1 = tl.load(
+            SIN_ptr + rows[:, None] * ROPE_DIM + HALF_ROPE + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+        cos0 = tl.load(
+            COS_ptr + rows[:, None] * ROPE_DIM + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+        cos1 = tl.load(
+            COS_ptr + rows[:, None] * ROPE_DIM + HALF_ROPE + offs_hr[None, :],
+            mask=m_td,
+            other=0.0,
+        ).to(tl.float32)
+
+        in_base = rows[:, None] * TOTAL_DIM
+        q_out_base = rows[:, None] * Q_DIM
+        kv_out_base = rows[:, None] * KV_DIM
+
+        for g in range(GQA):
+            h = kv_h * GQA + g
+            q_in = IN_ptr + in_base + (2 * h) * HEAD_DIM
+            g_in = IN_ptr + in_base + (2 * h + 1) * HEAD_DIM
+            q_out = Q_ptr + q_out_base + h * HEAD_DIM
+            g_out = GATE_ptr + q_out_base + h * HEAD_DIM
+
+            tl.store(
+                g_out + offs_d[None, :],
+                tl.load(g_in + offs_d[None, :], mask=m_td, other=0.0),
+                mask=m_td,
+            )
+
+            x1 = tl.load(q_in + offs_hr[None, :], mask=m_td, other=0.0).to(tl.float32)
+            x2 = tl.load(q_in + HALF_ROPE + offs_hr[None, :], mask=m_td, other=0.0).to(
+                tl.float32
+            )
+            sq = tl.sum(x1 * x1, axis=1, keep_dims=True) + tl.sum(
+                x2 * x2, axis=1, keep_dims=True
+            )
+            if HAS_PASS:
+                xp = tl.load(q_in + offs_pass[None, :], mask=m_td, other=0.0).to(
+                    tl.float32
+                )
+                sq = sq + tl.sum(xp * xp, axis=1, keep_dims=True)
+            rstd = tl.rsqrt(sq * (1.0 / HEAD_DIM) + EPS)
+            nx1 = x1 * rstd * qw_r0
+            nx2 = x2 * rstd * qw_r1
+            tl.store(
+                q_out + offs_hr[None, :],
+                (nx1 * cos0 - nx2 * sin0).to(Q_ptr.dtype.element_ty),
+                mask=m_td,
+            )
+            tl.store(
+                q_out + HALF_ROPE + offs_hr[None, :],
+                (nx2 * cos1 + nx1 * sin1).to(Q_ptr.dtype.element_ty),
+                mask=m_td,
+            )
+            if HAS_PASS:
+                tl.store(
+                    q_out + offs_pass[None, :],
+                    (xp * rstd * qw_p).to(Q_ptr.dtype.element_ty),
+                    mask=m_td,
+                )
+
+        k_in = IN_ptr + in_base + 2 * Q_DIM + kv_h * HEAD_DIM
+        k_out = K_ptr + kv_out_base + kv_h * HEAD_DIM
+        kx1 = tl.load(k_in + offs_hr[None, :], mask=m_td, other=0.0).to(tl.float32)
+        kx2 = tl.load(k_in + HALF_ROPE + offs_hr[None, :], mask=m_td, other=0.0).to(
+            tl.float32
+        )
+        ksq = tl.sum(kx1 * kx1, axis=1, keep_dims=True) + tl.sum(
+            kx2 * kx2, axis=1, keep_dims=True
+        )
+        if HAS_PASS:
+            kxp = tl.load(k_in + offs_pass[None, :], mask=m_td, other=0.0).to(
+                tl.float32
+            )
+            ksq = ksq + tl.sum(kxp * kxp, axis=1, keep_dims=True)
+        krstd = tl.rsqrt(ksq * (1.0 / HEAD_DIM) + EPS)
+        nkx1 = kx1 * krstd * kw_r0
+        nkx2 = kx2 * krstd * kw_r1
+        tl.store(
+            k_out + offs_hr[None, :],
+            (nkx1 * cos0 - nkx2 * sin0).to(K_ptr.dtype.element_ty),
+            mask=m_td,
+        )
+        tl.store(
+            k_out + HALF_ROPE + offs_hr[None, :],
+            (nkx2 * cos1 + nkx1 * sin1).to(K_ptr.dtype.element_ty),
+            mask=m_td,
+        )
+        if HAS_PASS:
+            tl.store(
+                k_out + offs_pass[None, :],
+                (kxp * krstd * kw_p).to(K_ptr.dtype.element_ty),
+                mask=m_td,
+            )
+
+        v_in = IN_ptr + in_base + 2 * Q_DIM + KV_DIM + kv_h * HEAD_DIM
+        v_out = V_ptr + kv_out_base + kv_h * HEAD_DIM
+        tl.store(
+            v_out + offs_d[None, :],
+            tl.load(v_in + offs_d[None, :], mask=m_td, other=0.0),
+            mask=m_td,
+        )
+
+
 def split_qkvgate_gemma_rmsnorm_rope(
     input,
     sin,
@@ -757,6 +1171,44 @@ def split_qkvgate_gemma_rmsnorm_rope(
     gate_output = torch.empty(
         batch_size, q_hidden_size, device=input.device, dtype=input.dtype
     )
+    half_rope = rope_dim // 2
+    pass_dim = head_dim - rope_dim
+    if (
+        input.is_contiguous()
+        and sin.is_contiguous()
+        and cos.is_contiguous()
+        and head_dim <= 256
+        and (half_rope & (half_rope - 1)) == 0
+        and half_rope >= 16
+        and (pass_dim == 0 or pass_dim % 32 == 0)
+    ):
+        nq = q_hidden_size // head_dim
+        nkv = kv_hidden_size // head_dim
+        t_blk = _choose_t_blk(batch_size, nkv, num_vectorcore)
+        n_tasks = triton.cdiv(batch_size, t_blk) * nkv
+        _split_qkvgate_gemma_rmsnorm_rope_fast_kernel[(min(num_vectorcore, n_tasks),)](
+            input,
+            sin,
+            cos,
+            q_output,
+            k_output,
+            v_output,
+            gate_output,
+            q_weight,
+            k_weight,
+            batch_size,
+            NQ=nq,
+            NKV=nkv,
+            HEAD_DIM=head_dim,
+            ROPE_DIM=rope_dim,
+            HALF_ROPE=half_rope,
+            PASS_DIM_BLK=max(1, pass_dim),
+            HAS_PASS=(pass_dim > 0),
+            EPS=eps,
+            T_BLK=t_blk,
+        )
+        return q_output, k_output, v_output, gate_output
+
     n_cols = kv_hidden_size // KV_BLOCK_SIZE
     n_rows = (num_vectorcore + n_cols - 1) // n_cols
     split_qkvgate_gemma_rmsnorm_rope_kernel[(n_rows, n_cols, 1)](
@@ -779,8 +1231,8 @@ def split_qkvgate_gemma_rmsnorm_rope(
         KV_BLOCK_SIZE,
         head_dim,
         rope_dim,
-        rope_dim // 2,
-        head_dim - rope_dim,
+        half_rope,
+        pass_dim,
     )
 
     return q_output, k_output, v_output, gate_output
