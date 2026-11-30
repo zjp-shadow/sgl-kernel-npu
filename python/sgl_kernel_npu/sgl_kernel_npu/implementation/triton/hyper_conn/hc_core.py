@@ -1,4 +1,4 @@
-"""HC mix/combine with BF16 Cube projections (FP32 accumulate) and Triton gates."""
+"""HC mix (BF16 Cube projections) and combine (FP32 AIV gates, optional fused norm)."""
 
 from functools import lru_cache
 
@@ -45,20 +45,83 @@ def _mix(X, G, Y, ROWS: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _combine(B, R, G, Y, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+def _combine_gate_splitk(Normed, W, Part, ROWS, SPLITS: tl.constexpr, CHUNK: tl.constexpr):
+    offs = tl.arange(0, CHUNK)
+    heads = tl.arange(0, 4)
+    for task in range(tl.program_id(0), ROWS * SPLITS, tl.num_programs(0)):
+        row = (task // SPLITS).to(tl.int64)
+        sp = task % SPLITS
+        k_offs = sp * CHUNK + offs
+        m = k_offs < 10240
+        n = tl.load(Normed + row * 10240 + k_offs, mask=m, other=0.0).to(tl.float32)
+        w = tl.load(W + heads[:, None] * 10240 + k_offs[None, :], mask=m[None, :], other=0.0).to(tl.float32)
+        tl.store(Part + (row * SPLITS + sp) * 4 + heads, tl.sum(w * n[None, :], axis=1))
+
+
+@triton.jit
+def _combine_gate_full(Normed, W, Out, ROWS, BLOCK_K: tl.constexpr):
+    offs = tl.arange(0, BLOCK_K)
+    heads = tl.arange(0, 4)
+    for r in range(tl.program_id(0), ROWS, tl.num_programs(0)):
+        row = r.to(tl.int64)
+        acc = tl.full((4, BLOCK_K), 0.0, tl.float32)
+        for k in range(0, 10240, BLOCK_K):
+            k_offs = k + offs
+            m = k_offs < 10240
+            n = tl.load(Normed + row * 10240 + k_offs, mask=m, other=0.0).to(tl.float32)
+            w = tl.load(W + heads[:, None] * 10240 + k_offs[None, :], mask=m[None, :], other=0.0).to(tl.float32)
+            acc += w * n[None, :]
+        tl.store(Out + row * 4 + heads, tl.sum(acc, axis=1))
+
+
+@triton.jit
+def _combine(B, R, G, Y, ROWS: tl.constexpr, BLOCK: tl.constexpr, SPLITS: tl.constexpr):
     head = tl.arange(0, 4)
+    sp_offs = tl.arange(0, SPLITS)
     for task in range(
         tl.program_id(0), ROWS * tl.cdiv(2560, BLOCK), tl.num_programs(0)
     ):
         row = (task // tl.cdiv(2560, BLOCK)).to(tl.int64)
         col = (task % tl.cdiv(2560, BLOCK)) * BLOCK + tl.arange(0, BLOCK)
-        logits = tl.load(G + row * 4 + head).to(tl.float32)
+        if SPLITS == 1:
+            logits = tl.load(G + row * 4 + head).to(tl.float32)
+        else:
+            logits = tl.sum(
+                tl.load(G + (row * SPLITS + sp_offs[:, None]) * 4 + head[None, :]),
+                axis=0,
+            )
         gate = 2.0 * tl.sigmoid(logits * 0.25)
         block = tl.load(B + row * 2560 + col, col < 2560, other=0).to(tl.float32)
         offset = row * 10240 + head[:, None] * 2560 + col[None, :]
         residual = tl.load(R + offset, col[None, :] < 2560, other=0).to(tl.float32)
         y = tl.fma(block[None, :], gate[:, None], residual)
         tl.store(Y + offset, y, col[None, :] < 2560)
+
+
+@triton.jit
+def _combine_and_norm(B, R, G, NW, Y, YN, ROWS, SPLITS: tl.constexpr, EPS: tl.constexpr):
+    cols = tl.arange(0, 4096)
+    mask = cols < 2560
+    sp_offs = tl.arange(0, SPLITS)
+    for task in range(tl.program_id(0), ROWS * 4, tl.num_programs(0)):
+        row = (task // 4).to(tl.int64)
+        head = task % 4
+        if SPLITS == 1:
+            logit = tl.load(G + row * 4 + head).to(tl.float32)
+        else:
+            logit = tl.sum(tl.load(G + (row * SPLITS + sp_offs) * 4 + head), axis=0)
+        gate = 2.0 * tl.sigmoid(logit * 0.25)
+        block = tl.load(B + row * 2560 + cols, mask=mask, other=0.0).to(tl.float32)
+        offset = row * 10240 + head * 2560 + cols
+        residual = tl.load(R + offset, mask=mask, other=0.0).to(tl.float32)
+        # Retain BF16 rounding of the combined residual before next-layer norm.
+        y_bf16 = tl.fma(block, gate, residual).to(tl.bfloat16)
+        tl.store(Y + offset, y_bf16, mask=mask)
+        yf = y_bf16.to(tl.float32)
+        var = tl.sum(tl.where(mask, yf * yf, 0.0), axis=0) / 2560.0
+        rstd = 1.0 / tl.sqrt(var + EPS)
+        nw = tl.load(NW + head * 2560 + cols, mask=mask, other=0.0).to(tl.float32) + 1.0
+        tl.store(YN + offset, (yf * rstd * nw).to(tl.bfloat16), mask=mask)
 
 
 # Chunk rows to bound projection temporaries; the output still grows with R.
@@ -98,10 +161,31 @@ def mix_chunked(x, down, up, hc, hs):
     return out
 
 
+def _combine_gates_fp32(normed, weight):
+    rows = normed.shape[0]
+    if rows <= 3:
+        splits, chunk = 16, 1024
+    elif rows <= 7:
+        splits, chunk = 8, 2048
+    elif rows <= 16:
+        splits, chunk = 4, 4096
+    else:
+        gates = torch.empty((rows, 4), dtype=torch.float32, device=normed.device)
+        _combine_gate_full[_grid(normed, rows)](
+            normed, weight, gates, rows, 2048, enable_fp_fusion=False
+        )
+        return gates, 1
+    part = torch.empty((rows, splits, 4), dtype=torch.float32, device=normed.device)
+    _combine_gate_splitk[_grid(normed, rows * splits)](
+        normed, weight, part, rows, splits, chunk, enable_fp_fusion=False
+    )
+    return part, splits
+
+
 def _combine_project(block, residual, normed, weight, out):
-    gates = F.linear(normed, weight)
+    gates, splits = _combine_gates_fp32(normed, weight)
     _combine[_grid(residual, residual.shape[0] * 5)](
-        block, residual, gates, out, residual.shape[0], 512, enable_fp_fusion=False
+        block, residual, gates, out, residual.shape[0], 512, splits, enable_fp_fusion=False
     )
 
 
@@ -123,3 +207,49 @@ def combine_chunked(block, residual, normed, weight, hc, hs):
             out[start:stop],
         )
     return out
+
+
+def _combine_norm_project(block, residual, normed, weight, norm_weight, norm_eps, out, out_normed):
+    gates, splits = _combine_gates_fp32(normed, weight)
+    rows = residual.shape[0]
+    _combine_and_norm[_grid(residual, rows * 4)](
+        block,
+        residual,
+        gates,
+        norm_weight,
+        out,
+        out_normed,
+        rows,
+        splits,
+        float(norm_eps),
+        enable_fp_fusion=False,
+    )
+
+
+def combine_and_norm(block, residual, normed, weight, norm_weight, norm_eps, hc, hs):
+    y = torch.empty_like(residual)
+    y_normed = torch.empty_like(residual)
+    _combine_norm_project(
+        block, residual, normed, weight, norm_weight, norm_eps, y, y_normed
+    )
+    return y, y_normed
+
+
+def combine_and_norm_chunked(
+    block, residual, normed, weight, norm_weight, norm_eps, hc, hs
+):
+    out = torch.empty_like(residual)
+    out_normed = torch.empty_like(residual)
+    for start in range(0, residual.shape[0], ROW_BLOCK):
+        stop = min(start + ROW_BLOCK, residual.shape[0])
+        _combine_norm_project(
+            block[start:stop],
+            residual[start:stop],
+            normed[start:stop],
+            weight,
+            norm_weight,
+            norm_eps,
+            out[start:stop],
+            out_normed[start:stop],
+        )
+    return out, out_normed
