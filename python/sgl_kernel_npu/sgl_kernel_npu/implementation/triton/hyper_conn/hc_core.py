@@ -45,7 +45,9 @@ def _mix(X, G, Y, ROWS: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _combine_gate_splitk(Normed, W, Part, ROWS, SPLITS: tl.constexpr, CHUNK: tl.constexpr):
+def _combine_gate_splitk(
+    Normed, W, Part, ROWS, SPLITS: tl.constexpr, CHUNK: tl.constexpr
+):
     offs = tl.arange(0, CHUNK)
     heads = tl.arange(0, 4)
     for task in range(tl.program_id(0), ROWS * SPLITS, tl.num_programs(0)):
@@ -54,7 +56,9 @@ def _combine_gate_splitk(Normed, W, Part, ROWS, SPLITS: tl.constexpr, CHUNK: tl.
         k_offs = sp * CHUNK + offs
         m = k_offs < 10240
         n = tl.load(Normed + row * 10240 + k_offs, mask=m, other=0.0).to(tl.float32)
-        w = tl.load(W + heads[:, None] * 10240 + k_offs[None, :], mask=m[None, :], other=0.0).to(tl.float32)
+        w = tl.load(
+            W + heads[:, None] * 10240 + k_offs[None, :], mask=m[None, :], other=0.0
+        ).to(tl.float32)
         tl.store(Part + (row * SPLITS + sp) * 4 + heads, tl.sum(w * n[None, :], axis=1))
 
 
@@ -69,7 +73,9 @@ def _combine_gate_full(Normed, W, Out, ROWS, BLOCK_K: tl.constexpr):
             k_offs = k + offs
             m = k_offs < 10240
             n = tl.load(Normed + row * 10240 + k_offs, mask=m, other=0.0).to(tl.float32)
-            w = tl.load(W + heads[:, None] * 10240 + k_offs[None, :], mask=m[None, :], other=0.0).to(tl.float32)
+            w = tl.load(
+                W + heads[:, None] * 10240 + k_offs[None, :], mask=m[None, :], other=0.0
+            ).to(tl.float32)
             acc += w * n[None, :]
         tl.store(Out + row * 4 + heads, tl.sum(acc, axis=1))
 
@@ -99,7 +105,9 @@ def _combine(B, R, G, Y, ROWS: tl.constexpr, BLOCK: tl.constexpr, SPLITS: tl.con
 
 
 @triton.jit
-def _combine_and_norm(B, R, G, NW, Y, YN, ROWS, SPLITS: tl.constexpr, EPS: tl.constexpr):
+def _combine_and_norm(
+    B, R, G, NW, Y, YN, ROWS, SPLITS: tl.constexpr, EPS: tl.constexpr
+):
     cols = tl.arange(0, 4096)
     mask = cols < 2560
     sp_offs = tl.arange(0, SPLITS)
@@ -185,7 +193,14 @@ def _combine_gates_fp32(normed, weight):
 def _combine_project(block, residual, normed, weight, out):
     gates, splits = _combine_gates_fp32(normed, weight)
     _combine[_grid(residual, residual.shape[0] * 5)](
-        block, residual, gates, out, residual.shape[0], 512, splits, enable_fp_fusion=False
+        block,
+        residual,
+        gates,
+        out,
+        residual.shape[0],
+        512,
+        splits,
+        enable_fp_fusion=False,
     )
 
 
@@ -209,7 +224,9 @@ def combine_chunked(block, residual, normed, weight, hc, hs):
     return out
 
 
-def _combine_norm_project(block, residual, normed, weight, norm_weight, norm_eps, out, out_normed):
+def _combine_norm_project(
+    block, residual, normed, weight, norm_weight, norm_eps, out, out_normed
+):
     gates, splits = _combine_gates_fp32(normed, weight)
     rows = residual.shape[0]
     _combine_and_norm[_grid(residual, rows * 4)](

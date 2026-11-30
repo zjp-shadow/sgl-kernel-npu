@@ -76,7 +76,8 @@ def hc_mix(x, down, up, hc, hs, *, impl="auto"):
     are integers fixed at 4 and 2560. Compute h = SiLU(x @ down.T / 4),
     then average x * sigmoid(h @ up.T) across the four groups in FP32.
     Return a new contiguous BF16 [R,2560] tensor without modifying inputs.
-    impl defaults to auto, selecting the Triton/native hybrid.
+    impl defaults to auto, preferring TileLang on arch35 when available and
+    falling back to the Triton/native hybrid.
 
     torch_native is an independent accuracy reference for use outside graph
     capture; it is never selected automatically after a failure.

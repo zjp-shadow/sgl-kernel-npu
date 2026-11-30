@@ -40,7 +40,7 @@ gate = 2 * sigmoid(normed @ weight.T / 4)  # [R,4]
 output[r, h*2560+d] = residual[r, h*2560+d] + gate[r, h] * block[r, d]
 ```
 
-其中 `h=0..3`，`d=0..2559`。输出为连续 BF16 `[R,10240]`。当提供可选参数 `norm_weight`（`BF16 [10240]`）时，算子会在保留 BF16 combine 结果的基础上直接融合下一层 4×2560 Grouped Gemma RMSNorm 并返回 `(output, output_normed)`。`auto` 选择 Triton 实现。
+其中 `h=0..3`，`d=0..2559`。输出为连续 BF16 `[R,10240]`。当提供可选参数 `norm_weight`（`BF16 [10240]`）时，算子会在保留 BF16 combine 结果的基础上直接融合下一层 4×2560 Grouped Gemma RMSNorm 并返回 `(output, output_normed)`。`auto` 在 `arch35` 且 TileLang 可用时选择 `tilelang`，否则选择 `triton`。
 
 所有张量位于同一 NPU，输入不修改；零行返回空输出。
 

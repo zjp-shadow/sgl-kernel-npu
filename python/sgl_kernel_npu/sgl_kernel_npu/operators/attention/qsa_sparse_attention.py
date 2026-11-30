@@ -82,7 +82,8 @@ def qsa_sparse_attention(q, k, v, slots, softmax_scale=None, *, impl="auto"):
     [R,S]; negative entries are padding. q/slots may have row gaps; k/v
     must be contiguous. softmax_scale is a float or None; None and zero
     select 1/16. Return contiguous BF16 shaped as q, with zero empty rows.
-    impl defaults to auto, selecting the Triton/native hybrid.
+    impl defaults to auto, preferring TileLang on arch35 when available and
+    falling back to the Triton implementation.
 
     torch_native is an independent accuracy reference for use outside graph
     capture; it is never selected automatically after a failure.

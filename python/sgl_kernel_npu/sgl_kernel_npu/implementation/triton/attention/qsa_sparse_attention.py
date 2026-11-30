@@ -396,9 +396,7 @@ def _cube_gqa_partials(
     total_row_tiles = tl.load(ActiveTiles + row)
     contig_row_tiles = tl.load(ContigTiles + row)
     tile_start = split * TILES
-    tile_end = tl.maximum(
-        tile_start, tl.minimum(tile_start + TILES, total_row_tiles)
-    )
+    tile_end = tl.maximum(tile_start, tl.minimum(tile_start + TILES, total_row_tiles))
     contig_end = tl.maximum(tile_start, tl.minimum(tile_end, contig_row_tiles))
 
     # Loop 1: Full contiguous BLOCK-wide tiles (direct affine MTE2 loads, no gather/mask).

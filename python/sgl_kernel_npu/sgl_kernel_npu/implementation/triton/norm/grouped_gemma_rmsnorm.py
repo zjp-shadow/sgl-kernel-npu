@@ -1,7 +1,7 @@
 """Fused single-pass Triton Grouped Gemma RMSNorm for BF16 [R, 10240] (4x2560)."""
 
-from functools import lru_cache
 import math
+from functools import lru_cache
 
 import torch
 import triton

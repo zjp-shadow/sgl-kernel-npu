@@ -40,7 +40,7 @@ gate = 2 * sigmoid(normed @ weight.T / 4)  # [R,4]
 output[r, h*2560+d] = residual[r, h*2560+d] + gate[r, h] * block[r, d]
 ```
 
-Here `h=0..3` and `d=0..2559`. The output is contiguous BF16 `[R,10240]`. When optional `norm_weight` (`BF16 [10240]`) is provided, the kernel also fuses the next-layer 4×2560 Grouped Gemma RMSNorm on the BF16 combined residual and returns `(output, output_normed)`. `auto` selects the Triton implementation.
+Here `h=0..3` and `d=0..2559`. The output is contiguous BF16 `[R,10240]`. When optional `norm_weight` (`BF16 [10240]`) is provided, the kernel also fuses the next-layer 4×2560 Grouped Gemma RMSNorm on the BF16 combined residual and returns `(output, output_normed)`. `auto` selects `tilelang` on `arch35` when available, otherwise `triton`.
 
 All tensors are on the same NPU. Inputs are not modified; zero rows return empty output.
 

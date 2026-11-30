@@ -14,9 +14,9 @@ from functools import lru_cache
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang.ascend.language import simd as S
 import torch
 import torch.nn.functional as F
+from tilelang.ascend.language import simd as S
 
 from ..utils import get_npu_core_counts
 
@@ -72,12 +72,8 @@ def _compile_combine(with_norm: bool, num_blocks: int):
                             acc[0] = S.vld(g_ub[0], "NORM")
                             acc[1] = S.vdup(T.float32(0.0), "float32", m32)
                             for c in range(0, BK, VL * 2):
-                                nv0 = S.vcvt(
-                                    S.vld(n_ub[c], "UNPK_B16"), "float32", m32
-                                )
-                                wv0 = S.vcvt(
-                                    S.vld(w_ub[c], "UNPK_B16"), "float32", m32
-                                )
+                                nv0 = S.vcvt(S.vld(n_ub[c], "UNPK_B16"), "float32", m32)
+                                wv0 = S.vcvt(S.vld(w_ub[c], "UNPK_B16"), "float32", m32)
                                 nv1 = S.vcvt(
                                     S.vld(n_ub[c + VL], "UNPK_B16"), "float32", m32
                                 )
@@ -108,9 +104,7 @@ def _compile_combine(with_norm: bool, num_blocks: int):
                             bv = S.vcvt(S.vld(b_ub[c], "UNPK_B16"), "float32", m32)
                             rv = S.vcvt(S.vld(r_ub[c], "UNPK_B16"), "float32", m32)
                             yv = S.vadd(S.vmul(bv, gate_brc, m32), rv, m32)
-                            S.vsts(
-                                y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32"
-                            )
+                            S.vsts(y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32")
                     T.copy(y_ub, Y[row, head * D : (head + 1) * D])
 
     @T.prim_func
@@ -158,12 +152,8 @@ def _compile_combine(with_norm: bool, num_blocks: int):
                             acc[0] = S.vld(g_ub[0], "NORM")
                             acc[1] = S.vdup(T.float32(0.0), "float32", m32)
                             for c in range(0, BK, VL * 2):
-                                nv0 = S.vcvt(
-                                    S.vld(n_ub[c], "UNPK_B16"), "float32", m32
-                                )
-                                wv0 = S.vcvt(
-                                    S.vld(w_ub[c], "UNPK_B16"), "float32", m32
-                                )
+                                nv0 = S.vcvt(S.vld(n_ub[c], "UNPK_B16"), "float32", m32)
+                                wv0 = S.vcvt(S.vld(w_ub[c], "UNPK_B16"), "float32", m32)
                                 nv1 = S.vcvt(
                                     S.vld(n_ub[c + VL], "UNPK_B16"), "float32", m32
                                 )
@@ -225,9 +215,7 @@ def _compile_combine(with_norm: bool, num_blocks: int):
                             S.vmula(sq_acc[1], yf1, yf1, m32)
                         sq = S.vcadd(S.vadd(sq_acc[0], sq_acc[1], m32), m32)
                         var_v = S.vadds(S.vmuls(sq, T.float32(INV_D), m32), eps_s, m32)
-                        rstd_brc = S.vdupv(
-                            S.vdiv(one_v, S.vsqrt(var_v, m32), m32), m32
-                        )
+                        rstd_brc = S.vdupv(S.vdiv(one_v, S.vsqrt(var_v, m32), m32), m32)
                         for c in range(0, D, VL):
                             yf = S.vcvt(S.vld(y_ub[c], "UNPK_B16"), "float32", m32)
                             nwf = S.vadd(
@@ -236,9 +224,7 @@ def _compile_combine(with_norm: bool, num_blocks: int):
                                 m32,
                             )
                             yn = S.vmul(S.vmul(yf, rstd_brc, m32), nwf, m32)
-                            S.vsts(
-                                yn_ub[c], S.vcvt(yn, "bfloat16", m32), m32, "PK_B32"
-                            )
+                            S.vsts(yn_ub[c], S.vcvt(yn, "bfloat16", m32), m32, "PK_B32")
                     T.copy(y_ub, Y[row, head * D : (head + 1) * D])
                     T.copy(yn_ub, YN[row, head * D : (head + 1) * D])
 
@@ -246,7 +232,9 @@ def _compile_combine(with_norm: bool, num_blocks: int):
 
 
 @lru_cache(None)
-def _compile_down_silu_cube(BM: int, BN: int, BK: int, num_blocks: int, num_stages: int):
+def _compile_down_silu_cube(
+    BM: int, BN: int, BK: int, num_blocks: int, num_stages: int
+):
     ROWS = BM // 2
 
     @T.prim_func
@@ -281,7 +269,11 @@ def _compile_down_silu_cube(BM: int, BN: int, BK: int, num_blocks: int, num_stag
                                 w_l1,
                             )
                             T.gemm(
-                                x_l1, w_l1, c_l0c, transpose_B=True, clear_accum=(kt == 0)
+                                x_l1,
+                                w_l1,
+                                c_l0c,
+                                transpose_B=True,
+                                clear_accum=(kt == 0),
                             )
                     else:
                         for kt in T.Pipelined(10240 // BK, num_stages=num_stages):
@@ -294,7 +286,11 @@ def _compile_down_silu_cube(BM: int, BN: int, BK: int, num_blocks: int, num_stag
                                 w_l1,
                             )
                             T.gemm(
-                                x_l1, w_l1, c_l0c, transpose_B=True, clear_accum=(kt == 0)
+                                x_l1,
+                                w_l1,
+                                c_l0c,
+                                transpose_B=True,
+                                clear_accum=(kt == 0),
                             )
                     T.dual_copy(c_l0c, c_ub)
                     with T.SimdVF():
@@ -304,9 +300,7 @@ def _compile_down_silu_cube(BM: int, BN: int, BK: int, num_blocks: int, num_stag
                             h = S.vld(c_ub[r, 0], "NORM")
                             q = S.vmuls(h, T.float32(0.25), m_bn)
                             nq = S.vmuls(h, T.float32(-0.25), m_bn)
-                            y = S.vdiv(
-                                q, S.vadd(one_v, S.vexp(nq, m_bn), m_bn), m_bn
-                            )
+                            y = S.vdiv(q, S.vadd(one_v, S.vexp(nq, m_bn), m_bn), m_bn)
                             S.vsts(
                                 out_ub[r, 0],
                                 S.vcvt(y, "bfloat16", m_bn),
@@ -314,9 +308,7 @@ def _compile_down_silu_cube(BM: int, BN: int, BK: int, num_blocks: int, num_stag
                                 "PK_B32",
                             )
                     if rem == BM:
-                        T.dual_copy(
-                            out_ub, Act[r0 : r0 + BM, nt * BN : (nt + 1) * BN]
-                        )
+                        T.dual_copy(out_ub, Act[r0 : r0 + BM, nt * BN : (nt + 1) * BN])
                     else:
                         sub_r0 = r0 + sid * ROWS
                         sub_rem = T.max(0, T.min(ROWS, R_s - sub_r0))
@@ -375,7 +367,9 @@ def _compile_up_mix_cube(BM: int, BN: int, num_blocks: int):
                     if rem == BM:
                         for h in T.Pipelined(4, num_stages=2):
                             T.copy(Up[h * D + c0 : h * D + c0 + BN, 0:320], w_l1)
-                            T.gemm(a_l1, w_l1, g_l0c, transpose_B=True, clear_accum=True)
+                            T.gemm(
+                                a_l1, w_l1, g_l0c, transpose_B=True, clear_accum=True
+                            )
                             T.dual_copy(g_l0c, g_ub)
                             T.dual_copy(
                                 X[r0 : r0 + BM, h * D + c0 : h * D + c0 + BN], x_ub
@@ -415,7 +409,9 @@ def _compile_up_mix_cube(BM: int, BN: int, num_blocks: int):
                         sub_rem = T.max(0, T.min(ROWS, R_s - sub_r0))
                         for h in T.Pipelined(4, num_stages=2):
                             T.copy(Up[h * D + c0 : h * D + c0 + BN, 0:320], w_l1)
-                            T.gemm(a_l1, w_l1, g_l0c, transpose_B=True, clear_accum=True)
+                            T.gemm(
+                                a_l1, w_l1, g_l0c, transpose_B=True, clear_accum=True
+                            )
                             T.dual_copy(g_l0c, g_ub)
                             if sub_rem > 0:
                                 T.copy(
@@ -516,12 +512,8 @@ def _compile_silu_quarter_aiv(num_blocks: int):
                             h = S.vcvt(S.vld(x_ub[c], "UNPK_B16"), "float32", m32)
                             q = S.vmuls(h, T.float32(0.25), m32)
                             nq = S.vmuls(h, T.float32(-0.25), m32)
-                            yv = S.vdiv(
-                                q, S.vadd(one_v, S.vexp(nq, m32), m32), m32
-                            )
-                            S.vsts(
-                                y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32"
-                            )
+                            yv = S.vdiv(q, S.vadd(one_v, S.vexp(nq, m32), m32), m32)
+                            S.vsts(y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32")
                     if rem == B:
                         T.copy(y_ub, Y[off : off + B])
                     else:
@@ -563,19 +555,13 @@ def _compile_mix_aiv(num_blocks: int):
                             m32 = S.pset(32, "PAT_ALL")
                             one_v = S.vdup(T.float32(1.0), "float32", m32)
                             for c in range(0, D, VL):
-                                xv = S.vcvt(
-                                    S.vld(x_ub[c], "UNPK_B16"), "float32", m32
-                                )
-                                gv = S.vcvt(
-                                    S.vld(g_ub[c], "UNPK_B16"), "float32", m32
-                                )
+                                xv = S.vcvt(S.vld(x_ub[c], "UNPK_B16"), "float32", m32)
+                                gv = S.vcvt(S.vld(g_ub[c], "UNPK_B16"), "float32", m32)
                                 sig = S.vdiv(
                                     one_v,
                                     S.vadd(
                                         one_v,
-                                        S.vexp(
-                                            S.vmuls(gv, T.float32(-1.0), m32), m32
-                                        ),
+                                        S.vexp(S.vmuls(gv, T.float32(-1.0), m32), m32),
                                         m32,
                                     ),
                                     m32,
@@ -590,12 +576,8 @@ def _compile_mix_aiv(num_blocks: int):
                     with T.SimdVF():
                         m32 = S.pset(32, "PAT_ALL")
                         for c in range(0, D, VL):
-                            yv = S.vmuls(
-                                S.vld(acc_ub[c], "NORM"), T.float32(0.25), m32
-                            )
-                            S.vsts(
-                                y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32"
-                            )
+                            yv = S.vmuls(S.vld(acc_ub[c], "NORM"), T.float32(0.25), m32)
+                            S.vsts(y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32")
                     T.copy(y_ub, Y[row, 0:D])
 
     return tilelang.compile(main, target="ascend")

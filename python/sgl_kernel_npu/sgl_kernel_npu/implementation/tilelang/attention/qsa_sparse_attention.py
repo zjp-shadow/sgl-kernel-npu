@@ -18,8 +18,8 @@ from functools import lru_cache
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang.ascend.language import simd as S
 import torch
+from tilelang.ascend.language import simd as S
 
 from ..utils import get_npu_core_counts
 
@@ -277,10 +277,12 @@ def _compile_qsa_cube(group: int, hkv: int, use_split: bool, num_blocks: int):
             mask_ub = T.alloc_shared((BC,), "float32")
             sl_ub = T.alloc_shared((BC,), "int32")
 
-            T.annotate_buffer_versions({
-                k_l1: 2,
-                v_l1: 2,
-            })
+            T.annotate_buffer_versions(
+                {
+                    k_l1: 2,
+                    v_l1: 2,
+                }
+            )
 
             total_units = R_s * HKV * SPLITS_s
             iters = (total_units + num_blocks - 1) // num_blocks
@@ -452,12 +454,8 @@ def _compile_qsa_cube(group: int, hkv: int, use_split: bool, num_blocks: int):
                                     idx_k = full_g4 * 4 + k
                                     sk = sl_ub[idx_k]
                                     if sk >= 0:
-                                        T.copy(
-                                            K[sk, kv_head, 0:D], k_ub[idx_k, 0:D]
-                                        )
-                                        T.copy(
-                                            V[sk, kv_head, 0:D], v_ub[idx_k, 0:D]
-                                        )
+                                        T.copy(K[sk, kv_head, 0:D], k_ub[idx_k, 0:D])
+                                        T.copy(V[sk, kv_head, 0:D], v_ub[idx_k, 0:D])
                             T.copy(k_ub, k_l1)
                             T.gemm(
                                 q_l1, k_l1, qk_l0c, transpose_B=True, clear_accum=True
@@ -487,9 +485,7 @@ def _compile_qsa_cube(group: int, hkv: int, use_split: bool, num_blocks: int):
                                     w = S.vsel(S.vexpdif(sv, safe_m, m32), z, is_valid)
                                     rsum = S.vcadd(w, m32)
                                     old_l = S.vld(l_ub[r], "BRC_B32")
-                                    new_l = S.vadd(
-                                        S.vmul(old_l, corr, m32), rsum, m32
-                                    )
+                                    new_l = S.vadd(S.vmul(old_l, corr, m32), rsum, m32)
                                     S.vsts(m_ub[r], nxt_m, m_one, "ONEPT_B32")
                                     S.vsts(l_ub[r], new_l, m_one, "ONEPT_B32")
                                     S.vsts(alpha_ub[r], corr, m_one, "ONEPT_B32")
@@ -572,9 +568,7 @@ def _compile_qsa_cube(group: int, hkv: int, use_split: bool, num_blocks: int):
                                 is_pos = S.vcmp(denom, z, m32, op="gt")
                                 safe_d = S.vsel(denom, one, is_pos)
                                 for c in range(0, D, VL):
-                                    yv = S.vdiv(
-                                        S.vld(o_ub[r, c], "NORM"), safe_d, m32
-                                    )
+                                    yv = S.vdiv(S.vld(o_ub[r, c], "NORM"), safe_d, m32)
                                     S.vsts(
                                         o_out_ub[r, c],
                                         S.vcvt(yv, "bfloat16", m32),
@@ -732,7 +726,9 @@ def sparse_attention(q, k, v, slots, softmax_scale=None):
         )
     else:
         items = units * group
-        partial = torch.empty((items * splits, dim), dtype=torch.float32, device=q.device)
+        partial = torch.empty(
+            (items * splits, dim), dtype=torch.float32, device=q.device
+        )
         maxima = torch.empty((items * splits,), dtype=torch.float32, device=q.device)
         sums = torch.empty((items * splits,), dtype=torch.float32, device=q.device)
         k_qsa = _compile_qsa_cube(group, kv_heads, True, num_aic)

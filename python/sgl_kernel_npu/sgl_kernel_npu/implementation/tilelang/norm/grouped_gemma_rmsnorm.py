@@ -1,12 +1,12 @@
 """Fused single-pass TileLang-Ascend Grouped Gemma RMSNorm for BF16 [R, 10240] (4x2560)."""
 
-from functools import lru_cache
 import math
+from functools import lru_cache
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang.ascend.language import simd as S
 import torch
+from tilelang.ascend.language import simd as S
 
 from ..utils import get_npu_core_counts
 
@@ -51,9 +51,7 @@ def _compile_grouped_gemma_rmsnorm(num_blocks: int):
                             S.vmula(acc[1], x1, x1, m32)
                         sq = S.vcadd(S.vadd(acc[0], acc[1], m32), m32)
                         var_v = S.vadds(S.vmuls(sq, T.float32(INV_D), m32), eps_s, m32)
-                        rstd_brc = S.vdupv(
-                            S.vdiv(one_v, S.vsqrt(var_v, m32), m32), m32
-                        )
+                        rstd_brc = S.vdupv(S.vdiv(one_v, S.vsqrt(var_v, m32), m32), m32)
                         for c in range(0, D, VL):
                             xv = S.vcvt(S.vld(x_ub[c], "UNPK_B16"), "float32", m32)
                             wv = S.vadd(
@@ -62,9 +60,7 @@ def _compile_grouped_gemma_rmsnorm(num_blocks: int):
                                 m32,
                             )
                             yv = S.vmul(S.vmul(xv, rstd_brc, m32), wv, m32)
-                            S.vsts(
-                                y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32"
-                            )
+                            S.vsts(y_ub[c], S.vcvt(yv, "bfloat16", m32), m32, "PK_B32")
                     T.copy(y_ub, Y[row, head * D : (head + 1) * D])
 
     return tilelang.compile(main, target="ascend")

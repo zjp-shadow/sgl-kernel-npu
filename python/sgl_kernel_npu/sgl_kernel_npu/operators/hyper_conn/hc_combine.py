@@ -143,7 +143,8 @@ def hc_combine(
     Return a new BF16 [R,10240] tensor. When optional norm_weight (BF16 [10240])
     is provided, also fuse the next-layer 4x2560 Grouped Gemma RMSNorm on the
     BF16 combined residual and return (out, out_normed). Inputs are unchanged.
-    impl defaults to auto, selecting the Triton/native hybrid.
+    impl defaults to auto, preferring TileLang on arch35 when available and
+    falling back to the Triton implementation.
 
     torch_native is an independent accuracy reference for use outside graph
     capture; it is never selected automatically after a failure.

@@ -80,7 +80,8 @@ def grouped_gemma_rmsnorm(x, weight, group_size, eps, *, impl="auto"):
     x is contiguous BF16 [R,10240] and weight is contiguous BF16 [10240],
     both on the same NPU. group_size is 2560; eps is a finite positive float.
     Return a new BF16 tensor shaped as x, without modifying either input.
-    auto selects the Triton implementation, which reuses the existing norm kernel.
+    auto prefers the TileLang implementation on arch35 when available and
+    falls back to the Triton implementation.
 
     torch_native is an independent reference; it may synchronize and is not
     a graph fallback. No implementation is selected by catching errors.
