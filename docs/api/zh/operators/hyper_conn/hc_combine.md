@@ -4,12 +4,14 @@
 
 | impl | arch22 | arch35 |
 | --- | --- | --- |
-| `triton` / `auto` | 支持 | 支持 |
+| `tilelang` | 不支持 | 支持 |
+| `triton` | 支持 | 支持 |
+| `auto` | 支持 | 支持 |
 | `torch_native` | 支持 | 支持 |
 
 ## 签名
 
-`auto` → `triton`.
+`auto` → 在 `arch35` 且已安装 `tilelang` 时选择 `tilelang`，否则选择 `triton`。
 
 ```python
 from sgl_kernel_npu.operators.hyper_conn import hc_combine
@@ -52,7 +54,7 @@ output[r, h*2560+d] = residual[r, h*2560+d] + gate[r, h] * block[r, d]
 | `hc / hs` | int | — | required | 4 / 2560。 |
 | `norm_weight` | Tensor \| None | [10240], BF16 | None | 仅关键字可选参数：`block.device` 上的连续权重，用于融合下一层 Grouped Gemma RMSNorm。 |
 | `norm_eps` | float | — | 1e-6 | 仅关键字参数：提供 `norm_weight` 时使用的有限正 epsilon。 |
-| `impl` | str | — | "auto" | 仅关键字参数：auto、triton、torch_native。 |
+| `impl` | str | — | "auto" | 仅关键字参数：auto、tilelang、triton、torch_native。 |
 
 | 返回值 | 类型 | 形状 | 类型 | 设备 / 布局 |
 | --- | --- | --- | --- | --- |

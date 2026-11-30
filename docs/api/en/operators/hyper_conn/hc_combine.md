@@ -4,12 +4,14 @@
 
 | impl | arch22 | arch35 |
 | --- | --- | --- |
-| `triton` / `auto` | Supported | Supported |
+| `tilelang` | Unsupported | Supported |
+| `triton` | Supported | Supported |
+| `auto` | Supported | Supported |
 | `torch_native` | Supported | Supported |
 
 ## Signature
 
-`auto` → `triton`.
+`auto` → `tilelang` on `arch35` when `tilelang` is installed, otherwise `triton`.
 
 ```python
 from sgl_kernel_npu.operators.hyper_conn import hc_combine
@@ -52,7 +54,7 @@ All tensors are on the same NPU. Inputs are not modified; zero rows return empty
 | `hc / hs` | int | — | required | 4 / 2560. |
 | `norm_weight` | Tensor \| None | [10240], BF16 | None | Optional keyword-only contiguous weight on `block.device` to fuse next-layer Grouped Gemma RMSNorm. |
 | `norm_eps` | float | — | 1e-6 | Keyword-only finite positive epsilon used when `norm_weight` is provided. |
-| `impl` | str | — | "auto" | Keyword-only: auto, triton, torch_native. |
+| `impl` | str | — | "auto" | Keyword-only: auto, tilelang, triton, torch_native. |
 
 | Return | Type | Shape | Dtype | Device / layout |
 | --- | --- | --- | --- | --- |

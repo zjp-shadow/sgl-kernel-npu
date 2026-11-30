@@ -2,7 +2,9 @@
 
 from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
+from ..utils.tilelang_utils import tilelang_available
 
+_hc_mix_tilelang_fn = None
 _hc_mix_triton_fn = None
 _hc_mix_torch_fn = None
 
@@ -10,7 +12,32 @@ _hc_mix_torch_fn = None
 @register_impl(
     "hyper_conn.hc_mix",
     "auto",
-    supported_generations={Generation.ARCH22, Generation.ARCH35},
+    supported_generations={Generation.ARCH35},
+)
+def _hc_mix_auto_arch35(x, down, up, hc, hs):
+    if tilelang_available():
+        return _hc_mix_tilelang(x, down, up, hc, hs)
+    return _hc_mix_triton(x, down, up, hc, hs)
+
+
+@register_impl(
+    "hyper_conn.hc_mix",
+    "tilelang",
+    supported_generations={Generation.ARCH35},
+)
+def _hc_mix_tilelang(x, down, up, hc, hs):
+    global _hc_mix_tilelang_fn
+    if _hc_mix_tilelang_fn is None:
+        from ...implementation.tilelang.hyper_conn.hc import mix
+
+        _hc_mix_tilelang_fn = mix
+    return _hc_mix_tilelang_fn(x, down, up, hc, hs)
+
+
+@register_impl(
+    "hyper_conn.hc_mix",
+    "auto",
+    supported_generations={Generation.ARCH22},
 )
 @register_impl(
     "hyper_conn.hc_mix",

@@ -2,7 +2,9 @@
 
 from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
+from ..utils.tilelang_utils import tilelang_available
 
+_qsa_sparse_attention_tilelang_fn = None
 _qsa_sparse_attention_triton_fn = None
 _qsa_sparse_attention_torch_fn = None
 
@@ -10,7 +12,34 @@ _qsa_sparse_attention_torch_fn = None
 @register_impl(
     "attention.qsa_sparse_attention",
     "auto",
-    supported_generations={Generation.ARCH22, Generation.ARCH35},
+    supported_generations={Generation.ARCH35},
+)
+def _qsa_sparse_attention_auto_arch35(q, k, v, slots, softmax_scale=None):
+    if tilelang_available():
+        return _qsa_sparse_attention_tilelang(q, k, v, slots, softmax_scale)
+    return _qsa_sparse_attention_triton(q, k, v, slots, softmax_scale)
+
+
+@register_impl(
+    "attention.qsa_sparse_attention",
+    "tilelang",
+    supported_generations={Generation.ARCH35},
+)
+def _qsa_sparse_attention_tilelang(q, k, v, slots, softmax_scale=None):
+    global _qsa_sparse_attention_tilelang_fn
+    if _qsa_sparse_attention_tilelang_fn is None:
+        from ...implementation.tilelang.attention.qsa_sparse_attention import (
+            sparse_attention,
+        )
+
+        _qsa_sparse_attention_tilelang_fn = sparse_attention
+    return _qsa_sparse_attention_tilelang_fn(q, k, v, slots, softmax_scale)
+
+
+@register_impl(
+    "attention.qsa_sparse_attention",
+    "auto",
+    supported_generations={Generation.ARCH22},
 )
 @register_impl(
     "attention.qsa_sparse_attention",
