@@ -1,8 +1,8 @@
-"""BF16 HC wrappers: validate model shapes and bound FP32 projection scratch.
+"""BF16 HC wrappers: validate model shapes and bound projection scratch.
 
-Mix reuses the Triton sigmoid multiplication implementation.
+Mix fuses the quarter-scaled SiLU activation in Triton between BF16 projections.
 Mix/combine use direct execution through 8192 rows and 4096-row chunks above it.
-All conversions are per call, including during graph capture.
+Weights are read live on every call, including during graph replay.
 """
 
 import torch
