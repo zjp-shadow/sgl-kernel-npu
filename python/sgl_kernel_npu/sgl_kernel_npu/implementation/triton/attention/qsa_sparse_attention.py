@@ -291,12 +291,15 @@ def _grouped_partials(
 def _scan_active_tiles(
     Slots,
     ActiveTiles,
+    ContigTiles,
     SLOT_ROW: tl.constexpr,
     SLOT_COL: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     ROWS,
 ):
+    offs = tl.arange(0, BLOCK)
+    num_full_tiles = WIDTH // BLOCK
     for r in range(tl.program_id(0), ROWS, tl.num_programs(0)):
         row = r.to(tl.int64)
         last_valid = tl.full((), 0, tl.int32)
@@ -312,7 +315,23 @@ def _scan_active_tiles(
                 last_valid, tl.max(tl.where(scan_slots >= 0, offsets + 1, 0), 0)
             )
             scan -= 1
-        tl.store(ActiveTiles + row, tl.cdiv(last_valid, BLOCK))
+        active = tl.cdiv(last_valid, BLOCK)
+        tl.store(ActiveTiles + row, active)
+        # Count leading full BLOCK-wide tiles where slots[k] == s0 + k (s0 >= 0).
+        # Each tile checks its own base s0, so fragmented page_size=64 pages also qualify.
+        max_check = tl.minimum(active, num_full_tiles)
+        contig = tl.full((), 0, tl.int32)
+        ok = tl.full((), 1, tl.int32)
+        while (contig < max_check) & (ok == 1):
+            cols = contig * BLOCK + offs
+            sl = tl.load(Slots + row * SLOT_ROW + cols * SLOT_COL)
+            diff = sl - offs
+            s0 = tl.min(diff, 0)
+            if (s0 >= 0) & (s0 == tl.max(diff, 0)):
+                contig += 1
+            else:
+                ok = 0
+        tl.store(ContigTiles + row, contig)
 
 
 @triton.jit
@@ -322,6 +341,7 @@ def _cube_gqa_partials(
     V,
     Slots,
     ActiveTiles,
+    ContigTiles,
     Partial,
     Maxima,
     Sums,
@@ -346,7 +366,6 @@ def _cube_gqa_partials(
     SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
     START_UNIT: tl.constexpr,
-    USE_ACTIVE_TILES: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
 ):
     local_unit = tl.program_id(0).to(tl.int64)
@@ -371,87 +390,73 @@ def _cube_gqa_partials(
 
     k_base = kv_head * K_HEAD
     v_base = kv_head * V_HEAD
-    if USE_ACTIVE_TILES:
-        total_row_tiles = tl.load(ActiveTiles + row)
-        tile_start = split * TILES
-        tile_end = tl.maximum(
-            tile_start, tl.minimum(tile_start + TILES, total_row_tiles)
+    offs_b = tl.arange(0, BLOCK)
+    offs_b_idx = offs_b.to(tl.int64) if WIDE_OFFSETS else offs_b
+
+    total_row_tiles = tl.load(ActiveTiles + row)
+    contig_row_tiles = tl.load(ContigTiles + row)
+    tile_start = split * TILES
+    tile_end = tl.maximum(
+        tile_start, tl.minimum(tile_start + TILES, total_row_tiles)
+    )
+    contig_end = tl.maximum(tile_start, tl.minimum(tile_end, contig_row_tiles))
+
+    # Loop 1: Full contiguous BLOCK-wide tiles (direct affine MTE2 loads, no gather/mask).
+    for tile in range(tile_start, contig_end):
+        tile_idx = tile.to(tl.int64) if WIDE_OFFSETS else tile
+        s0 = tl.load(Slots + row * SLOT_ROW + (tile_idx * BLOCK) * SLOT_COL)
+        s0_idx = s0.to(tl.int64) if WIDE_OFFSETS else s0
+        kv_rows = s0_idx + offs_b_idx
+        k_bf16 = tl.load(K + kv_rows[:, None] * K_ROW + k_base + dims[None, :] * K_DIM)
+        v_bf16 = tl.load(V + kv_rows[:, None] * V_ROW + v_base + dims[None, :] * V_DIM)
+        scores = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * SCALE
+        scores = tl.where(scores == -float("inf"), float("nan"), scores)
+        tile_max = tl.max(scores, axis=1)
+        next_m = tl.maximum(m, tile_max)
+        safe_m = tl.where(next_m == -float("inf"), 0.0, next_m)
+        corr = tl.exp(m - safe_m)
+        w = tl.exp(scores - safe_m[:, None])
+        pv = tl.dot(w.to(tl.bfloat16), v_bf16, out_dtype=tl.float32)
+        acc = acc * corr[:, None] + pv
+        s = s * corr + tl.sum(w, axis=1)
+        m = next_m
+
+    # Loop 2: Partial tail or non-contiguous sparse tiles (mask-free safe-slot gather).
+    for tile in range(contig_end, tile_end):
+        tile_idx = tile.to(tl.int64) if WIDE_OFFSETS else tile
+        cols = tile_idx * BLOCK + offs_b_idx
+        slots = tl.load(
+            Slots + row * SLOT_ROW + cols * SLOT_COL, cols < WIDTH, other=-1
         )
-        for tile in range(tile_start, tile_end):
-            tile_idx = tile.to(tl.int64) if WIDE_OFFSETS else tile
-            cols = tile_idx * BLOCK + tl.arange(0, BLOCK)
-            slots = tl.load(
-                Slots + row * SLOT_ROW + cols * SLOT_COL, cols < WIDTH, other=-1
+        valid = (cols < WIDTH) & (slots >= 0)
+        max_slot = tl.max(slots, 0)
+        if max_slot >= 0:
+            # Replace padded slots with a guaranteed live slot in this tile so
+            # K/V loads stay mask-free and never touch un-selected rows (e.g. k[0]).
+            safe_slots = (
+                tl.where(valid, slots, max_slot).to(tl.int64)
+                if WIDE_OFFSETS
+                else tl.where(valid, slots, max_slot).to(tl.int32)
             )
-            valid = (cols < WIDTH) & (slots >= 0)
-            if tl.max(slots, 0) >= 0:
-                safe_slots = (
-                    tl.maximum(slots, 0).to(tl.int64)
-                    if WIDE_OFFSETS
-                    else tl.maximum(slots, 0).to(tl.int32)
-                )
-                k_bf16 = tl.load(
-                    K + safe_slots[:, None] * K_ROW + k_base + dims[None, :] * K_DIM,
-                    mask=valid[:, None],
-                    other=0.0,
-                )
-                v_bf16 = tl.load(
-                    V + safe_slots[:, None] * V_ROW + v_base + dims[None, :] * V_DIM,
-                    mask=valid[:, None],
-                    other=0.0,
-                )
-                scores = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * SCALE
-                scores = tl.where(scores == -float("inf"), float("nan"), scores)
-                scores = tl.where(valid[None, :], scores, -float("inf"))
-                tile_max = tl.max(scores, axis=1)
-                next_m = tl.maximum(m, tile_max)
-                safe_m = tl.where(next_m == -float("inf"), 0.0, next_m)
-                corr = tl.exp(m - safe_m)
-                w = tl.exp(scores - safe_m[:, None])
-                w = tl.where(valid[None, :], w, 0.0)
-                pv = tl.dot(w.to(tl.bfloat16), v_bf16, out_dtype=tl.float32)
-                acc = acc * corr[:, None] + pv
-                s = s * corr + tl.sum(w, axis=1)
-                m = next_m
-    else:
-        for tile in range(TILES):
-            base = split * TILES + tile
-            if WIDE_OFFSETS:
-                base = base.to(tl.int64)
-            cols = base * BLOCK + tl.arange(0, BLOCK)
-            slots = tl.load(
-                Slots + row * SLOT_ROW + cols * SLOT_COL, cols < WIDTH, other=-1
+            k_bf16 = tl.load(
+                K + safe_slots[:, None] * K_ROW + k_base + dims[None, :] * K_DIM
             )
-            valid = (cols < WIDTH) & (slots >= 0)
-            if tl.max(slots, 0) >= 0:
-                safe_slots = (
-                    tl.maximum(slots, 0).to(tl.int64)
-                    if WIDE_OFFSETS
-                    else tl.maximum(slots, 0).to(tl.int32)
-                )
-                k_bf16 = tl.load(
-                    K + safe_slots[:, None] * K_ROW + k_base + dims[None, :] * K_DIM,
-                    mask=valid[:, None],
-                    other=0.0,
-                )
-                v_bf16 = tl.load(
-                    V + safe_slots[:, None] * V_ROW + v_base + dims[None, :] * V_DIM,
-                    mask=valid[:, None],
-                    other=0.0,
-                )
-                scores = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * SCALE
-                scores = tl.where(scores == -float("inf"), float("nan"), scores)
-                scores = tl.where(valid[None, :], scores, -float("inf"))
-                tile_max = tl.max(scores, axis=1)
-                next_m = tl.maximum(m, tile_max)
-                safe_m = tl.where(next_m == -float("inf"), 0.0, next_m)
-                corr = tl.exp(m - safe_m)
-                w = tl.exp(scores - safe_m[:, None])
-                w = tl.where(valid[None, :], w, 0.0)
-                pv = tl.dot(w.to(tl.bfloat16), v_bf16, out_dtype=tl.float32)
-                acc = acc * corr[:, None] + pv
-                s = s * corr + tl.sum(w, axis=1)
-                m = next_m
+            v_bf16 = tl.load(
+                V + safe_slots[:, None] * V_ROW + v_base + dims[None, :] * V_DIM
+            )
+            scores = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * SCALE
+            scores = tl.where(scores == -float("inf"), float("nan"), scores)
+            scores = tl.where(valid[None, :], scores, -float("inf"))
+            tile_max = tl.max(scores, axis=1)
+            next_m = tl.maximum(m, tile_max)
+            safe_m = tl.where(next_m == -float("inf"), 0.0, next_m)
+            corr = tl.exp(m - safe_m)
+            w = tl.exp(scores - safe_m[:, None])
+            w = tl.where(valid[None, :], w, 0.0)
+            pv = tl.dot(w.to(tl.bfloat16), v_bf16, out_dtype=tl.float32)
+            acc = acc * corr[:, None] + pv
+            s = s * corr + tl.sum(w, axis=1)
+            m = next_m
 
     item_base = unit * GROUP
     litem_base = local_unit * GROUP
@@ -585,14 +590,10 @@ def _use_cube_gqa(q, k) -> bool:
 def _cube_configuration(rows: int, kv_heads: int):
     units = rows * kv_heads
     if units <= 2:
-        return 32, 16
-    if units <= 6:
-        return 32, 8
+        return 64, 8
     if units <= 16:
-        return 32, 4
-    if units <= 28:
-        return 32, 2
-    return 32, 1
+        return 64, 4
+    return 64, 1
 
 
 def _run_cube_gqa(q, k, v, slots, scale: float) -> torch.Tensor:
@@ -602,14 +603,11 @@ def _run_cube_gqa(q, k, v, slots, scale: float) -> torch.Tensor:
     width = slots.shape[1]
     block, splits = _cube_configuration(rows, kv_heads)
     wide_offsets = _wide_offsets(q, k, v, slots, block, splits)
-    use_active_tiles = rows >= 4
-    if use_active_tiles:
-        active_tiles = torch.empty((rows,), dtype=torch.int32, device=q.device)
-        _scan_active_tiles[(min(rows, _MAX_GRID_PROGRAMS),)](
-            slots, active_tiles, *slots.stride(), width, block, rows
-        )
-    else:
-        active_tiles = slots
+    active_tiles = torch.empty((rows,), dtype=torch.int32, device=q.device)
+    contig_tiles = torch.empty((rows,), dtype=torch.int32, device=q.device)
+    _scan_active_tiles[(min(rows, _MAX_GRID_PROGRAMS),)](
+        slots, active_tiles, contig_tiles, *slots.stride(), width, block, rows
+    )
     total_units = rows * kv_heads
     chunk_units = max(1, min(total_units, _MAX_GRID_PROGRAMS // splits))
     output = torch.empty(q.shape, device=q.device, dtype=q.dtype)
@@ -632,6 +630,7 @@ def _run_cube_gqa(q, k, v, slots, scale: float) -> torch.Tensor:
             v,
             slots,
             active_tiles,
+            contig_tiles,
             partial,
             maxima,
             sums,
@@ -649,7 +648,6 @@ def _run_cube_gqa(q, k, v, slots, scale: float) -> torch.Tensor:
             scale,
             block,
             start_unit,
-            use_active_tiles,
             wide_offsets,
             enable_fp_fusion=False,
         )
@@ -691,10 +689,12 @@ def sparse_attention(q, k, v, slots, softmax_scale=None):
     overflow. All-padding rows return zero. None or zero scale uses 1/16.
     The output is a new contiguous BF16 tensor with Q's shape.
 
-    For 24:2, 12:1, and 6:1 heads (group size 6..16), Triton reuses each KV
-    tile across all group query heads via Cube BF16 tl.dot with FP32
-    accumulation, choosing 16/8/4/2/1 splits for R*Hkv <= 2/6/16/28/>28 and
-    pre-scanning each row's last active tile when R >= 4.
+    For 24:2, 12:1, and 6:1 heads (group size 6..16), Triton processes 64
+    slots per tile and reuses each KV tile across all group query heads via
+    Cube BF16 tl.dot with FP32 accumulation, choosing 8/4/1 splits for
+    R*Hkv <= 2/16/>16. An AIV pre-scan finds each row's active tile count and
+    leading contiguous 64-slot tiles (direct affine MTE2 loads), falling back
+    to mask-free safe-slot gathers for partial tails and sparse tiles.
     For 3:1 heads, Triton reuses each KV tile across three query heads when
     address spans fit int32; otherwise it uses per-head int64 addressing.
     Triton processes 32 slots per tile. Safe 3:1 grouped inputs use 16/8/4/1
