@@ -4,8 +4,6 @@ import torch
 import triton
 import triton.language as tl
 
-from .qsa_torch_attention import torch_attention
-
 _MAX_GRID_PROGRAMS = 65535
 
 
@@ -290,6 +288,192 @@ def _grouped_partials(
 
 
 @triton.jit
+def _scan_active_tiles(
+    Slots,
+    ActiveTiles,
+    SLOT_ROW: tl.constexpr,
+    SLOT_COL: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROWS,
+):
+    for r in range(tl.program_id(0), ROWS, tl.num_programs(0)):
+        row = r.to(tl.int64)
+        last_valid = tl.full((), 0, tl.int32)
+        scan = tl.full((), (WIDTH + 255) // 256 - 1, tl.int32)
+        while (scan >= 0) & (last_valid == 0):
+            offsets = scan * 256 + tl.arange(0, 256)
+            scan_slots = tl.load(
+                Slots + row * SLOT_ROW + offsets * SLOT_COL,
+                offsets < WIDTH,
+                other=-1,
+            )
+            last_valid = tl.maximum(
+                last_valid, tl.max(tl.where(scan_slots >= 0, offsets + 1, 0), 0)
+            )
+            scan -= 1
+        tl.store(ActiveTiles + row, tl.cdiv(last_valid, BLOCK))
+
+
+@triton.jit
+def _cube_gqa_partials(
+    Q,
+    K,
+    V,
+    Slots,
+    ActiveTiles,
+    Partial,
+    Maxima,
+    Sums,
+    Output,
+    Q_ROW: tl.constexpr,
+    Q_HEAD: tl.constexpr,
+    Q_DIM: tl.constexpr,
+    K_ROW: tl.constexpr,
+    K_HEAD: tl.constexpr,
+    K_DIM: tl.constexpr,
+    V_ROW: tl.constexpr,
+    V_HEAD: tl.constexpr,
+    V_DIM: tl.constexpr,
+    SLOT_ROW: tl.constexpr,
+    SLOT_COL: tl.constexpr,
+    GROUP: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    WIDTH: tl.constexpr,
+    SPLITS: tl.constexpr,
+    TILES: tl.constexpr,
+    SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    START_UNIT: tl.constexpr,
+    USE_ACTIVE_TILES: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
+):
+    local_unit = tl.program_id(0).to(tl.int64)
+    unit = local_unit + START_UNIT
+    row = unit // KV_HEADS
+    kv_head = unit % KV_HEADS
+    split = tl.program_id(1)
+
+    q_offs = tl.arange(0, 16)
+    q_mask = q_offs < GROUP
+    dims = tl.arange(0, DIM)
+    if WIDE_OFFSETS:
+        dims = dims.to(tl.int64)
+    h_offs = kv_head * GROUP + q_offs
+
+    q_ptrs = Q + row * Q_ROW + h_offs[:, None] * Q_HEAD + dims[None, :] * Q_DIM
+    q_bf16 = tl.load(q_ptrs, mask=q_mask[:, None], other=0.0)
+
+    m = tl.full((16,), -float("inf"), tl.float32)
+    s = tl.full((16,), 0.0, tl.float32)
+    acc = tl.full((16, DIM), 0.0, tl.float32)
+
+    k_base = kv_head * K_HEAD
+    v_base = kv_head * V_HEAD
+    if USE_ACTIVE_TILES:
+        total_row_tiles = tl.load(ActiveTiles + row)
+        tile_start = split * TILES
+        tile_end = tl.maximum(
+            tile_start, tl.minimum(tile_start + TILES, total_row_tiles)
+        )
+        for tile in range(tile_start, tile_end):
+            tile_idx = tile.to(tl.int64) if WIDE_OFFSETS else tile
+            cols = tile_idx * BLOCK + tl.arange(0, BLOCK)
+            slots = tl.load(
+                Slots + row * SLOT_ROW + cols * SLOT_COL, cols < WIDTH, other=-1
+            )
+            valid = (cols < WIDTH) & (slots >= 0)
+            if tl.max(slots, 0) >= 0:
+                safe_slots = (
+                    tl.maximum(slots, 0).to(tl.int64)
+                    if WIDE_OFFSETS
+                    else tl.maximum(slots, 0).to(tl.int32)
+                )
+                k_bf16 = tl.load(
+                    K + safe_slots[:, None] * K_ROW + k_base + dims[None, :] * K_DIM,
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                v_bf16 = tl.load(
+                    V + safe_slots[:, None] * V_ROW + v_base + dims[None, :] * V_DIM,
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                scores = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * SCALE
+                scores = tl.where(scores == -float("inf"), float("nan"), scores)
+                scores = tl.where(valid[None, :], scores, -float("inf"))
+                tile_max = tl.max(scores, axis=1)
+                next_m = tl.maximum(m, tile_max)
+                safe_m = tl.where(next_m == -float("inf"), 0.0, next_m)
+                corr = tl.exp(m - safe_m)
+                w = tl.exp(scores - safe_m[:, None])
+                w = tl.where(valid[None, :], w, 0.0)
+                pv = tl.dot(w.to(tl.bfloat16), v_bf16, out_dtype=tl.float32)
+                acc = acc * corr[:, None] + pv
+                s = s * corr + tl.sum(w, axis=1)
+                m = next_m
+    else:
+        for tile in range(TILES):
+            base = split * TILES + tile
+            if WIDE_OFFSETS:
+                base = base.to(tl.int64)
+            cols = base * BLOCK + tl.arange(0, BLOCK)
+            slots = tl.load(
+                Slots + row * SLOT_ROW + cols * SLOT_COL, cols < WIDTH, other=-1
+            )
+            valid = (cols < WIDTH) & (slots >= 0)
+            if tl.max(slots, 0) >= 0:
+                safe_slots = (
+                    tl.maximum(slots, 0).to(tl.int64)
+                    if WIDE_OFFSETS
+                    else tl.maximum(slots, 0).to(tl.int32)
+                )
+                k_bf16 = tl.load(
+                    K + safe_slots[:, None] * K_ROW + k_base + dims[None, :] * K_DIM,
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                v_bf16 = tl.load(
+                    V + safe_slots[:, None] * V_ROW + v_base + dims[None, :] * V_DIM,
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                scores = tl.dot(q_bf16, tl.trans(k_bf16), out_dtype=tl.float32) * SCALE
+                scores = tl.where(scores == -float("inf"), float("nan"), scores)
+                scores = tl.where(valid[None, :], scores, -float("inf"))
+                tile_max = tl.max(scores, axis=1)
+                next_m = tl.maximum(m, tile_max)
+                safe_m = tl.where(next_m == -float("inf"), 0.0, next_m)
+                corr = tl.exp(m - safe_m)
+                w = tl.exp(scores - safe_m[:, None])
+                w = tl.where(valid[None, :], w, 0.0)
+                pv = tl.dot(w.to(tl.bfloat16), v_bf16, out_dtype=tl.float32)
+                acc = acc * corr[:, None] + pv
+                s = s * corr + tl.sum(w, axis=1)
+                m = next_m
+
+    item_base = unit * GROUP
+    litem_base = local_unit * GROUP
+    if SPLITS == 1:
+        res = acc / tl.where(s > 0, s, 1.0)[:, None]
+        tl.store(
+            Output + (item_base + q_offs[:, None]) * DIM + dims[None, :],
+            res.to(tl.bfloat16),
+            mask=q_mask[:, None],
+        )
+    else:
+        part_offs = (litem_base + q_offs) * SPLITS + split
+        tl.store(
+            Partial + part_offs[:, None] * DIM + dims[None, :],
+            acc,
+            mask=q_mask[:, None],
+        )
+        tl.store(Maxima + part_offs, m, mask=q_mask)
+        tl.store(Sums + part_offs, s, mask=q_mask)
+
+
+@triton.jit
 def _merge_partials(
     Partial,
     Maxima,
@@ -393,9 +577,94 @@ def _wide_offsets(q, k, v, slots, block, splits):
     )
 
 
-def _use_torch(q, k, slots):
-    # All accepted widths exceed one tile; only the local head pair matters.
-    return (q.shape[1], k.shape[1]) != (3, 1)
+def _use_cube_gqa(q, k) -> bool:
+    group = q.shape[1] // k.shape[1]
+    return q.dtype == torch.bfloat16 and 6 <= group <= 16
+
+
+def _cube_configuration(rows: int, kv_heads: int):
+    units = rows * kv_heads
+    if units <= 2:
+        return 32, 16
+    if units <= 6:
+        return 32, 8
+    if units <= 16:
+        return 32, 4
+    if units <= 28:
+        return 32, 2
+    return 32, 1
+
+
+def _run_cube_gqa(q, k, v, slots, scale: float) -> torch.Tensor:
+    rows, heads, dim = q.shape
+    kv_heads = k.shape[1]
+    group = heads // kv_heads
+    width = slots.shape[1]
+    block, splits = _cube_configuration(rows, kv_heads)
+    wide_offsets = _wide_offsets(q, k, v, slots, block, splits)
+    use_active_tiles = rows >= 4
+    if use_active_tiles:
+        active_tiles = torch.empty((rows,), dtype=torch.int32, device=q.device)
+        _scan_active_tiles[(min(rows, _MAX_GRID_PROGRAMS),)](
+            slots, active_tiles, *slots.stride(), width, block, rows
+        )
+    else:
+        active_tiles = slots
+    total_units = rows * kv_heads
+    chunk_units = max(1, min(total_units, _MAX_GRID_PROGRAMS // splits))
+    output = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    if splits == 1:
+        partial = maxima = sums = output
+    else:
+        partial = torch.empty(
+            (chunk_units * group, splits, dim), device=q.device, dtype=torch.float32
+        )
+        maxima = torch.empty(
+            (chunk_units * group, splits), device=q.device, dtype=torch.float32
+        )
+        sums = torch.empty_like(maxima)
+    tiles = triton.cdiv(width, splits * block)
+    for start_unit in range(0, total_units, chunk_units):
+        count_units = min(chunk_units, total_units - start_unit)
+        _cube_gqa_partials[(count_units, splits)](
+            q,
+            k,
+            v,
+            slots,
+            active_tiles,
+            partial,
+            maxima,
+            sums,
+            output,
+            *q.stride(),
+            *k.stride(),
+            *v.stride(),
+            *slots.stride(),
+            group,
+            kv_heads,
+            dim,
+            width,
+            splits,
+            tiles,
+            scale,
+            block,
+            start_unit,
+            use_active_tiles,
+            wide_offsets,
+            enable_fp_fusion=False,
+        )
+        if splits != 1:
+            _merge_partials[(count_units * group,)](
+                partial,
+                maxima,
+                sums,
+                output,
+                dim,
+                splits,
+                start_unit * group,
+                enable_fp_fusion=False,
+            )
+    return output
 
 
 def _use_grouped(q, k, wide_offsets):
@@ -422,11 +691,14 @@ def sparse_attention(q, k, v, slots, softmax_scale=None):
     overflow. All-padding rows return zero. None or zero scale uses 1/16.
     The output is a new contiguous BF16 tensor with Q's shape.
 
+    For 24:2, 12:1, and 6:1 heads (group size 6..16), Triton reuses each KV
+    tile across all group query heads via Cube BF16 tl.dot with FP32
+    accumulation, choosing 16/8/4/2/1 splits for R*Hkv <= 2/6/16/28/>28 and
+    pre-scanning each row's last active tile when R >= 4.
     For 3:1 heads, Triton reuses each KV tile across three query heads when
     address spans fit int32; otherwise it uses per-head int64 addressing.
-    Other head pairs use masked gathers and FP32 matrix operations.
-    Triton processes 32 slots per tile. Safe grouped inputs use 16/8/4/1
-    splits for R=1..2/3..7/8..31/>=32; wide addresses use 8 splits.
+    Triton processes 32 slots per tile. Safe 3:1 grouped inputs use 16/8/4/1
+    splits for R=1..2/3..7/8..31/>=32; wide 3:1 addresses use 8 splits.
     Few rows need more KV parallelism; more rows need less merging.
     Split softmax states are rescaled to their shared maximum before merging.
     Launches are chunked to stay within the 65535-program grid limit.
@@ -442,11 +714,12 @@ def sparse_attention(q, k, v, slots, softmax_scale=None):
     width = slots.shape[1]
     if rows == 0 or k.shape[0] == 0:
         return torch.zeros(q.shape, dtype=q.dtype, device=q.device)
+    scale = softmax_scale or dim**-0.5
+    if _use_cube_gqa(q, k):
+        return _run_cube_gqa(q, k, v, slots, scale)
     block, splits = _configuration(q, k, v, slots)
     wide_offsets = _wide_offsets(q, k, v, slots, block, splits)
     grouped = _use_grouped(q, k, wide_offsets)
-    if _use_torch(q, k, slots):
-        return torch_attention(q, k, v, slots, softmax_scale or dim**-0.5)
     items = rows * heads
     chunk_items = min(items, _MAX_GRID_PROGRAMS // splits)
     if grouped:
