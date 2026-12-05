@@ -296,3 +296,124 @@ def test_fused_gdn_prefill_strongly_correlated_keys():
     ].float().norm().item()
     assert o_rel <= 0.025, f"Correlated-key output rel L2 too high: {o_rel}"
     assert h_rel <= 0.015, f"Correlated-key state rel L2 too high: {h_rel}"
+
+
+@pytest.mark.parametrize("ssm_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+def test_fused_gdn_prefill_tilelang_extended_scenarios(ssm_dtype, activation):
+    """Verify TileLang fused_gdn_prefill extended coverage: FP32 SSM, fused Gated RMSNorm,
+    non-power-of-2 NK, empty sequence, negative cache_indices, and Radix Cache checkpointing."""
+    from sgl_kernel_npu.operators.attention.gdn import (
+        build_gdn_prefill_chunk_meta,
+        fused_gdn_prefill,
+    )
+    from sgl_kernel_npu.operators.utils.tilelang_utils import tilelang_available
+
+    if not (torch.npu.is_available() and tilelang_available()):
+        pytest.skip("Requires Ascend 950 NPU with TileLang-Ascend")
+
+    torch.npu.manual_seed(77)
+    nk, nv, d = 12, 24, 128  # non-power-of-2 NK!
+    seq_lens = (130, 33, 0, 45)
+    pad_extra = 11
+    total_valid = sum(seq_lens)
+    t_pad = total_valid + pad_extra
+    b_size = len(seq_lens)
+    qkv_dim = (2 * nk + nv) * d
+    v_dim = nv * d
+    dev = torch.device("npu")
+
+    mixed_qkv = torch.randn((t_pad, qkv_dim), dtype=torch.bfloat16, device=dev) * 0.5
+    z_part = torch.randn((t_pad, v_dim), dtype=torch.bfloat16, device=dev) * 0.5
+    qkvz = torch.cat([mixed_qkv, z_part], dim=-1).contiguous()
+    a = torch.randn((t_pad, nv), dtype=torch.bfloat16, device=dev) * 0.3
+    b_in = torch.randn((t_pad, nv), dtype=torch.bfloat16, device=dev) * 0.5
+    A_log = torch.randn((nv,), dtype=torch.float32, device=dev) * 0.2 - 1.0
+    dt_bias = torch.randn((nv,), dtype=torch.bfloat16, device=dev) * 0.1
+    norm_w = torch.randn((d,), dtype=torch.float32, device=dev) * 0.5 + 1.0
+    ssm0 = torch.randn((16, nv, d, d), dtype=ssm_dtype, device=dev) * 0.1
+    cache_indices = torch.tensor([1, -1, 3, 4], dtype=torch.int32, device=dev)
+    cu_list = [0]
+    for sl in seq_lens:
+        cu_list.append(cu_list[-1] + sl)
+    cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=dev)
+    ci, co, _, tv = build_gdn_prefill_chunk_meta(seq_lens, dev, chunk_size=64)
+    ckpt_idx = torch.tensor([1, 0, -1, 0], dtype=torch.int32, device=dev)
+    ckpt_dst = torch.tensor([8, 9, -1, 10], dtype=torch.int32, device=dev)
+
+    ssm_ref = ssm0.clone()
+    o_ref = fused_gdn_prefill(
+        mixed_qkv,
+        a,
+        b_in,
+        A_log,
+        dt_bias,
+        ssm_ref,
+        cache_indices,
+        cu_seqlens,
+        ci,
+        co,
+        nk,
+        nv,
+        total_valid_tokens=tv,
+        ckpt_chunk_idx=ckpt_idx,
+        ckpt_dst_slots=ckpt_dst,
+        norm_weight=norm_w,
+        norm_eps=1e-6,
+        activation=activation,
+        z_source=qkvz,
+        z_offset=qkv_dim,
+        impl="torch_native",
+    )
+    ssm_tl = ssm0.clone()
+    o_tl = fused_gdn_prefill(
+        mixed_qkv,
+        a,
+        b_in,
+        A_log,
+        dt_bias,
+        ssm_tl,
+        cache_indices,
+        cu_seqlens,
+        ci,
+        co,
+        nk,
+        nv,
+        total_valid_tokens=tv,
+        ckpt_chunk_idx=ckpt_idx,
+        ckpt_dst_slots=ckpt_dst,
+        norm_weight=norm_w,
+        norm_eps=1e-6,
+        activation=activation,
+        z_source=qkvz,
+        z_offset=qkv_dim,
+        impl="tilelang",
+    )
+    assert o_tl[tv:].abs().max().item() == 0.0
+    valid_mask = torch.zeros((tv,), dtype=torch.bool, device=dev)
+    for bi, sl in enumerate(seq_lens):
+        if cache_indices[bi].item() >= 0 and sl > 0:
+            valid_mask[cu_list[bi] : cu_list[bi + 1]] = True
+    cos_o = F.cosine_similarity(
+        o_tl[:tv][valid_mask].float().flatten(),
+        o_ref[:tv][valid_mask].float().flatten(),
+        dim=0,
+    ).item()
+    assert cos_o > 0.9998, f"Output cosine too low: {cos_o}"
+    for bi, sl in enumerate(seq_lens):
+        slot = cache_indices[bi].item()
+        if slot >= 0:
+            cos_h = F.cosine_similarity(
+                ssm_tl[slot].float().flatten(),
+                ssm_ref[slot].float().flatten(),
+                dim=0,
+            ).item()
+            assert cos_h > 0.9998, f"State cosine too low: {cos_h}"
+            dst = ckpt_dst[bi].item()
+            if dst >= 0 and sl > 0:
+                cos_c = F.cosine_similarity(
+                    ssm_tl[dst].float().flatten(),
+                    ssm_ref[dst].float().flatten(),
+                    dim=0,
+                ).item()
+                assert cos_c > 0.9998, f"Ckpt cosine too low: {cos_c}"

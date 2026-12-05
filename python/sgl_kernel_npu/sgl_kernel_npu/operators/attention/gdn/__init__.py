@@ -14,7 +14,11 @@ from .fused_gdn_decode_rmsnorm import (
 )
 from .fused_gdn_gating import fused_gdn_gating
 from .fused_gdn_gating_without_sigmoid import fused_gdn_gating_without_sigmoid
-from .fused_gdn_prefill import build_gdn_prefill_chunk_meta, fused_gdn_prefill
+from .fused_gdn_prefill import (
+    build_gdn_prefill_chunk_meta,
+    can_run_fused_gdn_prefill,
+    fused_gdn_prefill,
+)
 from .fused_gdn_verify import create_gdn_verify_workspace, fused_gdn_verify
 from .fused_gdn_verify_rmsnorm import (
     can_run_fused_gdn_verify_rmsnorm,
@@ -33,6 +37,7 @@ __all__ = [
     "build_gdn_prefill_chunk_meta",
     "can_run_fused_gdn_commit",
     "can_run_fused_gdn_decode_rmsnorm",
+    "can_run_fused_gdn_prefill",
     "can_run_fused_gdn_verify_rmsnorm",
     "chunk_delta_h",
     "chunk_fwd_o",

@@ -163,7 +163,7 @@
 | [fia_prep](operators/attention/fia_prep.md) | `triton`, `torch_native` |
 | [fused_gdn_decode](operators/attention/gdn/fused_gdn_decode.md) | `triton`, `torch_native` |
 | [fused_gdn_decode_rmsnorm](operators/attention/gdn/fused_gdn_decode_rmsnorm.md) | `tilelang` (ARCH35), `triton`, `torch_native` |
-| [fused_gdn_prefill](operators/attention/gdn/fused_gdn_prefill.md) | `triton` (ARCH35), `torch_native` |
+| [fused_gdn_prefill](operators/attention/gdn/fused_gdn_prefill.md) | `tilelang` (ARCH35), `triton` (ARCH35), `torch_native` |
 | [fused_conv1d_decode_gating](operators/attention/gdn/fused_conv1d_decode_gating.md) | `triton`, `torch_native` |
 | [fused_rmsnorm_gated_strided_z](operators/attention/gdn/fused_rmsnorm_gated_strided_z.md) | `triton`, `torch_native` |
 | [fused_gdn_verify](operators/attention/gdn/fused_gdn_verify.md) | `triton` (ARCH35), `torch_native` |

@@ -13,13 +13,18 @@ def fused_gdn_prefill(
     ssm_states: torch.Tensor,
     cache_indices: torch.Tensor,
     cu_seqlens: torch.Tensor,
-    chunk_indices: torch.Tensor,
-    chunk_offsets: torch.Tensor,
+    chunk_indices: Optional[torch.Tensor],
+    chunk_offsets: Optional[torch.Tensor],
     num_k_heads: int,
     num_v_heads: int,
     total_valid_tokens: Optional[int] = None,
     ckpt_chunk_idx: Optional[torch.Tensor] = None,
     ckpt_dst_slots: Optional[torch.Tensor] = None,
+    norm_weight: Optional[torch.Tensor] = None,
+    norm_eps: float = 1e-6,
+    activation: str = "silu",
+    z_source: Optional[torch.Tensor] = None,
+    z_offset: int = 0,
 ) -> torch.Tensor:
     """Independent FP32 PyTorch recurrent reference for fused_gdn_prefill."""
     D = 128
@@ -32,14 +37,20 @@ def fused_gdn_prefill(
     dev = mixed_qkv.device
     scale = D**-0.5
 
-    if chunk_indices.shape[0] == 0:
+    if total_valid_tokens is None:
+        total_valid_tokens = int(cu_seqlens[-1].item()) if B > 0 else 0
+    if T == 0 or B <= 0 or total_valid_tokens <= 0:
+        return torch.zeros((T, NV, D), dtype=mixed_qkv.dtype, device=dev)
+    if chunk_indices is not None and chunk_indices.shape[0] == 0:
         return torch.zeros((T, NV, D), dtype=mixed_qkv.dtype, device=dev)
 
     Q_DIM = NK * D
     K_DIM = NK * D
+    V_DIM = NV * D
+    QKV_DIM = Q_DIM + K_DIM + V_DIM
     q_raw = mixed_qkv[:, :Q_DIM].view(T, NK, D).float()
     k_raw = mixed_qkv[:, Q_DIM : Q_DIM + K_DIM].view(T, NK, D).float()
-    v_raw = mixed_qkv[:, Q_DIM + K_DIM :].view(T, NV, D).float()
+    v_raw = mixed_qkv[:, Q_DIM + K_DIM : QKV_DIM].view(T, NV, D).float()
 
     q_norm = F.normalize(q_raw, p=2, dim=-1, eps=1e-6)
     k_norm = F.normalize(k_raw, p=2, dim=-1, eps=1e-6)
@@ -55,7 +66,7 @@ def fused_gdn_prefill(
     )
     beta_all = torch.sigmoid(b.float())
 
-    o = torch.zeros((T, NV, D), dtype=mixed_qkv.dtype, device=dev)
+    o = torch.zeros((T, NV, D), dtype=torch.float32, device=dev)
     cu_list = cu_seqlens.cpu().tolist()
     cache_list = cache_indices.cpu().tolist()
     save_ckpt = ckpt_chunk_idx is not None and ckpt_dst_slots is not None
@@ -67,6 +78,8 @@ def fused_gdn_prefill(
         eos = int(cu_list[bi + 1])
         seq_len = eos - bos
         slot = int(cache_list[bi])
+        if slot < 0 or seq_len <= 0:
+            continue
         h = ssm_states[slot].float().clone()  # [NV, DV, DK]
         ckpt_tok = -1
         ckpt_dst = -1
@@ -91,8 +104,25 @@ def fused_gdn_prefill(
             v_pred = torch.bmm(h, kt.unsqueeze(-1)).squeeze(-1)  # [NV, D]
             v_delta = (vt - v_pred) * bt
             h = h + torch.bmm(v_delta.unsqueeze(-1), kt.unsqueeze(1))
-            o[t] = (torch.bmm(h, qt.unsqueeze(-1)).squeeze(-1) * scale).to(o.dtype)
+            o[t] = torch.bmm(h, qt.unsqueeze(-1)).squeeze(-1) * scale
 
         ssm_states[slot].copy_(h.to(ssm_states.dtype))
 
-    return o
+    if norm_weight is not None:
+        z_src = z_source if z_source is not None else mixed_qkv
+        z_off = int(z_offset) if z_source is not None else QKV_DIM
+        z = z_src[:T, z_off : z_off + V_DIM].view(T, NV, D).float()
+        w = norm_weight.float().view(1, 1, D)
+        rstd = torch.rsqrt(o.pow(2).mean(dim=-1, keepdim=True) + float(norm_eps))
+        act = str(activation).lower()
+        if act == "sigmoid":
+            gate = torch.sigmoid(z)
+        elif act in ("silu", "swish"):
+            gate = F.silu(z)
+        else:
+            raise ValueError(f"Unsupported activation: {activation!r}")
+        o = o * rstd * w * gate
+        if T > total_valid_tokens:
+            o[total_valid_tokens:].zero_()
+
+    return o.to(mixed_qkv.dtype)
