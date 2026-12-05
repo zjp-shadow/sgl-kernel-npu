@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -276,7 +277,10 @@ def _auto_arch35_impl(
     workspace,
     linear_layer_idx,
 ):
-    if tilelang_available() and can_run_fused_gdn_verify_rmsnorm(
+    if (
+        os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0") != "1"
+        and tilelang_available()
+        and can_run_fused_gdn_verify_rmsnorm(
         qkvz,
         ba,
         conv_weights_t,
@@ -293,6 +297,7 @@ def _auto_arch35_impl(
         head_dim=head_dim,
         query_start_loc=query_start_loc,
         activation=activation,
+        )
     ):
         return _get_tilelang_mod().fused_gdn_verify_rmsnorm(
             qkvz,

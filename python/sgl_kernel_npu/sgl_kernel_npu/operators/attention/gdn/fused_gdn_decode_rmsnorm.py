@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -222,7 +223,11 @@ def _auto_arch35_impl(
     norm_eps,
     activation,
 ):
-    if tilelang_available() and can_run_fused_gdn_decode_rmsnorm(
+    if (
+        os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE", "0") != "1"
+        and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG", "0") != "1"
+        and tilelang_available()
+        and can_run_fused_gdn_decode_rmsnorm(
         projected_states_qkvz,
         projected_states_ba,
         conv_weights_t,
@@ -235,6 +240,7 @@ def _auto_arch35_impl(
         num_k_heads,
         num_v_heads,
         activation=activation,
+        )
     ):
         return _get_tilelang_mod().fused_gdn_decode_rmsnorm(
             projected_states_qkvz,

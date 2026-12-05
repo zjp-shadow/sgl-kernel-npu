@@ -7,12 +7,14 @@ Fuses single-token Gated DeltaNet decode into ONE 56-AIV kernel:
   4. Gated RMSNorm output: RMSNorm(o, norm_weight, norm_eps) * gate(z) (silu/swish/sigmoid)
 
 Key DaVinci v5 (dav-c310) optimizations:
-  - Alias-free SSMState_in / SSMState_out params + 2-stage T.Pipelined enable full 3-pipe
-    overlap (PIPE_MTE2 | PIPE_V SimdVF | PIPE_MTE3), hitting ~1.41 TB/s (97% HBM peak).
-  - Streaming L2 cache control (NOTALLOC_KEEP load + NOTALLOC_CI store).
-  - Algebraic latency hiding inside SimdVF: precomputes kb = k * beta and kq = <kb, q>,
-    evaluates <s_dec, k> and <s_dec, q> in parallel (4 vcadds in flight across 2 rows),
-    and fuses RMSNorm(o) * gate(z) via a single VST_VLD barrier.
+  - Continuous 2-stage T.Pipelined across all (iters * G) heads with alias-free
+    SSMState_in / SSMState_out, ping-ponged Conv1d/QKV buffers, and per-head
+    double-buffered Out stores — eliminating inter-group pipeline drains for all G >= 1.
+  - Streaming L2 hints (NOTALLOC_KEEP / NOTALLOC_CI) for large SSM states and
+    L2-resident NORMAL_FV stores for ConvState and Out (consumed immediately by out_proj).
+  - Hardware SFU division (precision="ftz_true") + algebraic latency hiding inside SimdVF:
+    precomputes kb = k * beta and kq = <kb, q>, evaluates <s_dec, k> and <s_dec, q> in
+    parallel (4 vcadds in flight across 2 rows), and fuses RMSNorm(o) * gate(z).
 """
 
 from functools import lru_cache
@@ -52,60 +54,62 @@ def _compile_gdn_decode_rmsnorm(
     INV_D = 1.0 / float(d)
     L2_LOAD = "NOTALLOC_KEEP"
     L2_STORE = "NOTALLOC_CI"
+    L2_SMALL_ST = "NORMAL_FV"
 
     @T.macro
-    def conv1d_4tap_128(acc, win_ub, cw_ub, col_off, m32):
+    def conv1d_4tap_128(acc, win_ub, pp, cw_ub, col_off, m32):
         # Use literal constant indices for acc[0]/acc[1] and taps 0..3; bisheng
         # miscompiles vmula(&(acc[hi])) inside nested C++ unrolled loops.
         acc[0] = S.vmul(
-            S.vcvt(S.vld(win_ub[0, col_off], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[0, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 0, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 0, col_off], "UNPK_B16"), "float32", m32),
             m32,
         )
         acc[1] = S.vmul(
-            S.vcvt(S.vld(win_ub[0, col_off + VL], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[0, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 0, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 0, col_off + VL], "UNPK_B16"), "float32", m32),
             m32,
         )
         S.vmula(
             acc[0],
-            S.vcvt(S.vld(win_ub[1, col_off], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[1, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 1, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 1, col_off], "UNPK_B16"), "float32", m32),
             m32,
         )
         S.vmula(
             acc[1],
-            S.vcvt(S.vld(win_ub[1, col_off + VL], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[1, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 1, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 1, col_off + VL], "UNPK_B16"), "float32", m32),
             m32,
         )
         S.vmula(
             acc[0],
-            S.vcvt(S.vld(win_ub[2, col_off], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[2, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 2, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 2, col_off], "UNPK_B16"), "float32", m32),
             m32,
         )
         S.vmula(
             acc[1],
-            S.vcvt(S.vld(win_ub[2, col_off + VL], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[2, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 2, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 2, col_off + VL], "UNPK_B16"), "float32", m32),
             m32,
         )
         S.vmula(
             acc[0],
-            S.vcvt(S.vld(win_ub[3, col_off], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[3, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 3, col_off], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 3, col_off], "UNPK_B16"), "float32", m32),
             m32,
         )
         S.vmula(
             acc[1],
-            S.vcvt(S.vld(win_ub[3, col_off + VL], "UNPK_B16"), "float32", m32),
-            S.vcvt(S.vld(cw_ub[3, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(win_ub[pp, 3, col_off + VL], "UNPK_B16"), "float32", m32),
+            S.vcvt(S.vld(cw_ub[pp, 3, col_off + VL], "UNPK_B16"), "float32", m32),
             m32,
         )
 
     @T.macro
     def run_head_vf(
+        pp,
         g_idx,
         s_in,
         s_out,
@@ -113,7 +117,7 @@ def _compile_gdn_decode_rmsnorm(
         k_ub,
         v_ub,
         z_ub,
-        y_ub,
+        y_head_ub,
         dec_ub,
         beta_ub,
         o_ub,
@@ -124,12 +128,12 @@ def _compile_gdn_decode_rmsnorm(
             m32 = S.pset(32, "PAT_ALL")
             m1 = S.pset(32, "PAT_VL1")
             one = S.vdup(T.float32(1.0), "float32", m32)
-            q0 = S.vld(q_ub[0], "NORM")
-            q1 = S.vld(q_ub[VL], "NORM")
-            k0 = S.vld(k_ub[0], "NORM")
-            k1 = S.vld(k_ub[VL], "NORM")
-            dec_brc = S.vld(dec_ub[g_idx], "BRC_B32")
-            beta_brc = S.vld(beta_ub[g_idx], "BRC_B32")
+            q0 = S.vld(q_ub[pp, 0], "NORM")
+            q1 = S.vld(q_ub[pp, VL], "NORM")
+            k0 = S.vld(k_ub[pp, 0], "NORM")
+            k1 = S.vld(k_ub[pp, VL], "NORM")
+            dec_brc = S.vld(dec_ub[pp, g_idx], "BRC_B32")
+            beta_brc = S.vld(beta_ub[pp, g_idx], "BRC_B32")
 
             kb0 = S.vmul(k0, beta_brc, m32)
             kb1 = S.vmul(k1, beta_brc, m32)
@@ -174,8 +178,8 @@ def _compile_gdn_decode_rmsnorm(
                 oqA_s = S.vcadd(tq[0], m32)
                 oqB_s = S.vcadd(tq[1], m32)
 
-                vA = S.vld(v_ub[g_idx, r], "BRC_B32")
-                vB = S.vld(v_ub[g_idx, r + 1], "BRC_B32")
+                vA = S.vld(v_ub[pp, g_idx, r], "BRC_B32")
+                vB = S.vld(v_ub[pp, g_idx, r + 1], "BRC_B32")
                 dA = S.vsub(vA, S.vdupv(vhA_s, m32), m32)
                 dB = S.vsub(vB, S.vdupv(vhB_s, m32), m32)
 
@@ -212,21 +216,23 @@ def _compile_gdn_decode_rmsnorm(
                 w1 = S.vld(nw_ub[VL], "NORM")
             sq = S.vcadd(S.vadd(S.vmul(o0, o0, m32), S.vmul(o1, o1, m32), m32), m32)
             var = S.vadds(S.vmuls(sq, T.float32(INV_D), m32), norm_eps_s, m32)
-            rstd = S.vdupv(S.vdiv(one, S.vsqrt(var, m32), m32), m32)
-            z0 = S.vcvt(S.vld(z_ub[g_idx * d], "UNPK_B16"), "float32", m32)
-            z1 = S.vcvt(S.vld(z_ub[g_idx * d + VL], "UNPK_B16"), "float32", m32)
+            rstd = S.vdupv(
+                S.vdiv(one, S.vsqrt(var, m32), m32, precision="ftz_true"), m32
+            )
+            z0 = S.vcvt(S.vld(z_ub[pp, g_idx * d], "UNPK_B16"), "float32", m32)
+            z1 = S.vcvt(S.vld(z_ub[pp, g_idx * d + VL], "UNPK_B16"), "float32", m32)
             denom0 = S.vadd(one, S.vexp(S.vneg(z0, m32), m32), m32)
             denom1 = S.vadd(one, S.vexp(S.vneg(z1, m32), m32), m32)
             if gate_act == "sigmoid":
-                gate0 = S.vdiv(one, denom0, m32)
-                gate1 = S.vdiv(one, denom1, m32)
+                gate0 = S.vdiv(one, denom0, m32, precision="ftz_true")
+                gate1 = S.vdiv(one, denom1, m32, precision="ftz_true")
             else:
-                gate0 = S.vdiv(z0, denom0, m32)
-                gate1 = S.vdiv(z1, denom1, m32)
+                gate0 = S.vdiv(z0, denom0, m32, precision="ftz_true")
+                gate1 = S.vdiv(z1, denom1, m32, precision="ftz_true")
             y0 = S.vmul(S.vmul(S.vmul(o0, rstd, m32), w0, m32), gate0, m32)
             y1 = S.vmul(S.vmul(S.vmul(o1, rstd, m32), w1, m32), gate1, m32)
-            S.vsts(y_ub[g_idx * d], S.vcvt(y0, "bfloat16", m32), m32, "PK_B32")
-            S.vsts(y_ub[g_idx * d + VL], S.vcvt(y1, "bfloat16", m32), m32, "PK_B32")
+            S.vsts(y_head_ub[0], S.vcvt(y0, "bfloat16", m32), m32, "PK_B32")
+            S.vsts(y_head_ub[VL], S.vcvt(y1, "bfloat16", m32), m32, "PK_B32")
 
     @T.prim_func
     def main(
@@ -249,82 +255,98 @@ def _compile_gdn_decode_rmsnorm(
             nw_ub = T.alloc_shared((d,), norm_w_dtype)
             T.copy(NormW[0:d], nw_ub)
 
-            # Contiguous [old_3; new_1] windows -> slice [1:4] is the exact shifted ConvState!
-            q_win_ub = T.alloc_shared((4, d), "bfloat16")
-            k_win_ub = T.alloc_shared((4, d), "bfloat16")
-            v_win_ub = T.alloc_shared((4, GD), "bfloat16")
-            cwq_ub = T.alloc_shared((4, d), "bfloat16")
-            cwk_ub = T.alloc_shared((4, d), "bfloat16")
-            cwv_ub = T.alloc_shared((4, GD), "bfloat16")
+            # 2-slot ping-ponged [old_3; new_1] windows surviving across G heads of an iteration.
+            q_win_ub = T.alloc_shared((2, 4, d), "bfloat16")
+            k_win_ub = T.alloc_shared((2, 4, d), "bfloat16")
+            v_win_ub = T.alloc_shared((2, 4, GD), "bfloat16")
+            cwq_ub = T.alloc_shared((2, 4, d), "bfloat16")
+            cwk_ub = T.alloc_shared((2, 4, d), "bfloat16")
+            cwv_ub = T.alloc_shared((2, 4, GD), "bfloat16")
 
-            q_ub = T.alloc_shared((d,), "float32")
-            k_ub = T.alloc_shared((d,), "float32")
-            v_ub = T.alloc_shared((G, d), "float32")
-            z_ub = T.alloc_shared((GD,), "bfloat16")
-            y_ub = T.alloc_shared((GD,), "bfloat16")
+            q_ub = T.alloc_shared((2, d), "float32")
+            k_ub = T.alloc_shared((2, d), "float32")
+            v_ub = T.alloc_shared((2, G, d), "float32")
+            z_ub = T.alloc_shared((2, GD), "bfloat16")
+            y_head_ub = T.alloc_shared((d,), "bfloat16")
             o_ub = T.alloc_shared((d,), "float32")
 
-            b_ub = T.alloc_shared((VL,), "bfloat16")
-            a_ub = T.alloc_shared((VL,), "bfloat16")
-            alog_ub = T.alloc_shared((VL,), alog_dtype)
-            dtb_ub = T.alloc_shared((VL,), dt_bias_dtype)
-            dec_ub = T.alloc_shared((VL,), "float32")
-            beta_ub = T.alloc_shared((VL,), "float32")
+            b_ub = T.alloc_shared((2, VL), "bfloat16")
+            a_ub = T.alloc_shared((2, VL), "bfloat16")
+            alog_ub = T.alloc_shared((2, VL), alog_dtype)
+            dtb_ub = T.alloc_shared((2, VL), dt_bias_dtype)
+            dec_ub = T.alloc_shared((2, VL), "float32")
+            beta_ub = T.alloc_shared((2, VL), "float32")
 
             s_in = T.alloc_shared((d, d), "bfloat16")
             s_out = T.alloc_shared((d, d), "bfloat16")
-            if G > 1:
-                T.annotate_buffer_versions({s_in: 2, s_out: 2})
+            T.annotate_buffer_versions({s_in: 2, s_out: 2, y_head_ub: 2})
 
             total_groups = B_s * nk
-            iters = (total_groups + num_aiv - 1) // num_aiv
+            iters = T.if_then_else(
+                bx < total_groups,
+                T.truncdiv(total_groups - bx + num_aiv - 1, num_aiv),
+                0,
+            )
 
-            for it in T.serial(iters):
+            # Continuous 2-stage pipeline across all (iters * G) heads (no inter-group drain).
+            for idx in T.Pipelined(iters * G, num_stages=2):
+                it = idx // G
+                g = idx % G
+                pp = it & 1
                 gid = bx + it * num_aiv
-                if gid < total_groups:
-                    b_idx = gid // nk
-                    hk = gid % nk
-                    slot = CacheIdx[b_idx]
-                    hv0 = hk * G
+                b_idx = T.truncdiv(gid, nk)
+                hk = gid % nk
+                slot = CacheIdx[b_idx]
+                hv0 = hk * G
 
-                    if slot >= 0:
+                if slot >= 0:
+                    if g == 0:
                         q_off = hk * d
                         k_off = Q_DIM + hk * d
                         v_off0 = Q_DIM + K_DIM + hv0 * d
                         z_off0 = QKV_DIM + hv0 * d
 
                         T.copy(
-                            ConvState[slot, 0:3, q_off : q_off + d], q_win_ub[0:3, 0:d]
+                            ConvState[slot, 0:3, q_off : q_off + d],
+                            q_win_ub[pp, 0:3, 0:d],
                         )
-                        T.copy(QKVZ[b_idx, q_off : q_off + d], q_win_ub[3, 0:d])
+                        T.copy(QKVZ[b_idx, q_off : q_off + d], q_win_ub[pp, 3, 0:d])
                         T.copy(
-                            ConvState[slot, 0:3, k_off : k_off + d], k_win_ub[0:3, 0:d]
+                            ConvState[slot, 0:3, k_off : k_off + d],
+                            k_win_ub[pp, 0:3, 0:d],
                         )
-                        T.copy(QKVZ[b_idx, k_off : k_off + d], k_win_ub[3, 0:d])
+                        T.copy(QKVZ[b_idx, k_off : k_off + d], k_win_ub[pp, 3, 0:d])
                         T.copy(
                             ConvState[slot, 0:3, v_off0 : v_off0 + GD],
-                            v_win_ub[0:3, 0:GD],
+                            v_win_ub[pp, 0:3, 0:GD],
                         )
-                        T.copy(QKVZ[b_idx, v_off0 : v_off0 + GD], v_win_ub[3, 0:GD])
-                        T.copy(QKVZ[b_idx, z_off0 : z_off0 + GD], z_ub)
-                        T.copy(ConvW[0:4, q_off : q_off + d], cwq_ub)
-                        T.copy(ConvW[0:4, k_off : k_off + d], cwk_ub)
-                        T.copy(ConvW[0:4, v_off0 : v_off0 + GD], cwv_ub)
-                        T.copy(BA[b_idx, hv0 : hv0 + G], b_ub[0:G])
-                        T.copy(BA[b_idx, nv + hv0 : nv + hv0 + G], a_ub[0:G])
-                        T.copy(ALog[hv0 : hv0 + G], alog_ub[0:G])
-                        T.copy(DtBias[hv0 : hv0 + G], dtb_ub[0:G])
+                        T.copy(
+                            QKVZ[b_idx, v_off0 : v_off0 + GD], v_win_ub[pp, 3, 0:GD]
+                        )
+                        T.copy(QKVZ[b_idx, z_off0 : z_off0 + GD], z_ub[pp, 0:GD])
+                        T.copy(ConvW[0:4, q_off : q_off + d], cwq_ub[pp, 0:4, 0:d])
+                        T.copy(ConvW[0:4, k_off : k_off + d], cwk_ub[pp, 0:4, 0:d])
+                        T.copy(ConvW[0:4, v_off0 : v_off0 + GD], cwv_ub[pp, 0:4, 0:GD])
+                        T.copy(BA[b_idx, hv0 : hv0 + G], b_ub[pp, 0:G])
+                        T.copy(BA[b_idx, nv + hv0 : nv + hv0 + G], a_ub[pp, 0:G])
+                        T.copy(ALog[hv0 : hv0 + G], alog_ub[pp, 0:G])
+                        T.copy(DtBias[hv0 : hv0 + G], dtb_ub[pp, 0:G])
 
-                        # Launch 3 contiguous ConvState shift stores (overlapping MTE3 with VEC).
+                        # 3 contiguous ConvState shift stores (NORMAL_FV avoids L2 CI stalls).
                         T.copy(
-                            q_win_ub[1:4, 0:d], ConvState[slot, 0:3, q_off : q_off + d]
+                            q_win_ub[pp, 1:4, 0:d],
+                            ConvState[slot, 0:3, q_off : q_off + d],
+                            l2_cache_ctrl=L2_SMALL_ST,
                         )
                         T.copy(
-                            k_win_ub[1:4, 0:d], ConvState[slot, 0:3, k_off : k_off + d]
+                            k_win_ub[pp, 1:4, 0:d],
+                            ConvState[slot, 0:3, k_off : k_off + d],
+                            l2_cache_ctrl=L2_SMALL_ST,
                         )
                         T.copy(
-                            v_win_ub[1:4, 0:GD],
+                            v_win_ub[pp, 1:4, 0:GD],
                             ConvState[slot, 0:3, v_off0 : v_off0 + GD],
+                            l2_cache_ctrl=L2_SMALL_ST,
                         )
 
                         with T.SimdVF():
@@ -335,17 +357,21 @@ def _compile_gdn_decode_rmsnorm(
                             twenty = S.vdup(T.float32(20.0), "float32", m_g)
 
                             # 1) GDN gating
-                            bv = S.vcvt(S.vld(b_ub[0], "UNPK_B16"), "float32", m_g)
-                            av = S.vcvt(S.vld(a_ub[0], "UNPK_B16"), "float32", m_g)
+                            bv = S.vcvt(S.vld(b_ub[pp, 0], "UNPK_B16"), "float32", m_g)
+                            av = S.vcvt(S.vld(a_ub[pp, 0], "UNPK_B16"), "float32", m_g)
                             al = (
-                                S.vcvt(S.vld(alog_ub[0], "UNPK_B16"), "float32", m_g)
+                                S.vcvt(
+                                    S.vld(alog_ub[pp, 0], "UNPK_B16"), "float32", m_g
+                                )
                                 if alog_dtype == "bfloat16"
-                                else S.vld(alog_ub[0], "NORM")
+                                else S.vld(alog_ub[pp, 0], "NORM")
                             )
                             db = (
-                                S.vcvt(S.vld(dtb_ub[0], "UNPK_B16"), "float32", m_g)
+                                S.vcvt(
+                                    S.vld(dtb_ub[pp, 0], "UNPK_B16"), "float32", m_g
+                                )
                                 if dt_bias_dtype == "bfloat16"
-                                else S.vld(dtb_ub[0], "NORM")
+                                else S.vld(dtb_ub[pp, 0], "NORM")
                             )
                             sp_in = S.vadd(av, db, m_g)
                             sp = S.vsel(
@@ -360,22 +386,25 @@ def _compile_gdn_decode_rmsnorm(
                                 one_g,
                                 S.vadd(one_g, S.vexp(S.vneg(bv, m_g), m_g), m_g),
                                 m_g,
+                                precision="ftz_true",
                             )
-                            S.vsts(dec_ub[0], dec, m_g, "NORM_B32")
-                            S.vsts(beta_ub[0], beta, m_g, "NORM_B32")
+                            S.vsts(dec_ub[pp, 0], dec, m_g, "NORM_B32")
+                            S.vsts(beta_ub[pp, 0], beta, m_g, "NORM_B32")
 
                             # 2) Q Conv1d + SiLU + L2Norm (scaled)
                             acc = S.alloc_local((2,), "float32")
-                            conv1d_4tap_128(acc, q_win_ub, cwq_ub, 0, m32)
+                            conv1d_4tap_128(acc, q_win_ub, pp, cwq_ub, 0, m32)
                             q0 = S.vdiv(
                                 acc[0],
                                 S.vadd(one, S.vexp(S.vneg(acc[0], m32), m32), m32),
                                 m32,
+                                precision="ftz_true",
                             )
                             q1 = S.vdiv(
                                 acc[1],
                                 S.vadd(one, S.vexp(S.vneg(acc[1], m32), m32), m32),
                                 m32,
+                                precision="ftz_true",
                             )
                             q_sq = S.vcadd(
                                 S.vadd(S.vmul(q0, q0, m32), S.vmul(q1, q1, m32), m32),
@@ -389,26 +418,31 @@ def _compile_gdn_decode_rmsnorm(
                                             S.vadds(q_sq, T.float32(1e-6), m32), m32
                                         ),
                                         m32,
+                                        precision="ftz_true",
                                     ),
                                     scale_s,
                                     m32,
                                 ),
                                 m32,
                             )
-                            S.vsts(q_ub[0], S.vmul(q0, inv_q, m32), m32, "NORM_B32")
-                            S.vsts(q_ub[VL], S.vmul(q1, inv_q, m32), m32, "NORM_B32")
+                            S.vsts(q_ub[pp, 0], S.vmul(q0, inv_q, m32), m32, "NORM_B32")
+                            S.vsts(
+                                q_ub[pp, VL], S.vmul(q1, inv_q, m32), m32, "NORM_B32"
+                            )
 
                             # 3) K Conv1d + SiLU + L2Norm
-                            conv1d_4tap_128(acc, k_win_ub, cwk_ub, 0, m32)
+                            conv1d_4tap_128(acc, k_win_ub, pp, cwk_ub, 0, m32)
                             k0 = S.vdiv(
                                 acc[0],
                                 S.vadd(one, S.vexp(S.vneg(acc[0], m32), m32), m32),
                                 m32,
+                                precision="ftz_true",
                             )
                             k1 = S.vdiv(
                                 acc[1],
                                 S.vadd(one, S.vexp(S.vneg(acc[1], m32), m32), m32),
                                 m32,
+                                precision="ftz_true",
                             )
                             k_sq = S.vcadd(
                                 S.vadd(S.vmul(k0, k0, m32), S.vmul(k1, k1, m32), m32),
@@ -419,94 +453,78 @@ def _compile_gdn_decode_rmsnorm(
                                     one,
                                     S.vsqrt(S.vadds(k_sq, T.float32(1e-6), m32), m32),
                                     m32,
+                                    precision="ftz_true",
                                 ),
                                 m32,
                             )
-                            S.vsts(k_ub[0], S.vmul(k0, inv_k, m32), m32, "NORM_B32")
-                            S.vsts(k_ub[VL], S.vmul(k1, inv_k, m32), m32, "NORM_B32")
+                            S.vsts(k_ub[pp, 0], S.vmul(k0, inv_k, m32), m32, "NORM_B32")
+                            S.vsts(
+                                k_ub[pp, VL], S.vmul(k1, inv_k, m32), m32, "NORM_B32"
+                            )
 
                             # 4) V Conv1d + SiLU for all G heads
                             for gi in range(G):
-                                conv1d_4tap_128(acc, v_win_ub, cwv_ub, gi * d, m32)
+                                conv1d_4tap_128(acc, v_win_ub, pp, cwv_ub, gi * d, m32)
                                 v0 = S.vdiv(
                                     acc[0],
                                     S.vadd(one, S.vexp(S.vneg(acc[0], m32), m32), m32),
                                     m32,
+                                    precision="ftz_true",
                                 )
                                 v1 = S.vdiv(
                                     acc[1],
                                     S.vadd(one, S.vexp(S.vneg(acc[1], m32), m32), m32),
                                     m32,
+                                    precision="ftz_true",
                                 )
-                                S.vsts(v_ub[gi, 0], v0, m32, "NORM_B32")
-                                S.vsts(v_ub[gi, VL], v1, m32, "NORM_B32")
+                                S.vsts(v_ub[pp, gi, 0], v0, m32, "NORM_B32")
+                                S.vsts(v_ub[pp, gi, VL], v1, m32, "NORM_B32")
 
-                        # 2-stage software-pipelined state update + fused RMSNorm*gate(z).
-                        if G > 1:
-                            for g in T.Pipelined(G, num_stages=2):
-                                T.copy(
-                                    SSMState_in[slot, hv0 + g, 0:d, 0:d],
-                                    s_in,
-                                    l2_cache_ctrl=L2_LOAD,
-                                )
-                                run_head_vf(
-                                    g,
-                                    s_in,
-                                    s_out,
-                                    q_ub,
-                                    k_ub,
-                                    v_ub,
-                                    z_ub,
-                                    y_ub,
-                                    dec_ub,
-                                    beta_ub,
-                                    o_ub,
-                                    nw_ub,
-                                    norm_eps_s,
-                                )
-                                T.copy(
-                                    s_out,
-                                    SSMState_out[slot, hv0 + g, 0:d, 0:d],
-                                    l2_cache_ctrl=L2_STORE,
-                                )
-                        else:
-                            T.copy(
-                                SSMState_in[slot, hv0, 0:d, 0:d],
-                                s_in,
-                                l2_cache_ctrl=L2_LOAD,
-                            )
-                            run_head_vf(
-                                0,
-                                s_in,
-                                s_out,
-                                q_ub,
-                                k_ub,
-                                v_ub,
-                                z_ub,
-                                y_ub,
-                                dec_ub,
-                                beta_ub,
-                                o_ub,
-                                nw_ub,
-                                norm_eps_s,
-                            )
-                            T.copy(
-                                s_out,
-                                SSMState_out[slot, hv0, 0:d, 0:d],
-                                l2_cache_ctrl=L2_STORE,
-                            )
-
-                        T.copy(y_ub, Out[b_idx, hv0 * d : hv0 * d + GD])
-                    else:
-                        with T.SimdVF():
-                            m32 = S.pset(32, "PAT_ALL")
-                            zb = S.vcvt(
-                                S.vdup(T.float32(0.0), "float32", m32), "bfloat16", m32
-                            )
-                            for gi in range(G):
-                                S.vsts(y_ub[gi * d], zb, m32, "PK_B32")
-                                S.vsts(y_ub[gi * d + VL], zb, m32, "PK_B32")
-                        T.copy(y_ub, Out[b_idx, hv0 * d : hv0 * d + GD])
+                    # Issue SSMState_in after Conv1d VF so Conv1d never waits on 32KB HBM load.
+                    T.copy(
+                        SSMState_in[slot, hv0 + g, 0:d, 0:d],
+                        s_in,
+                        l2_cache_ctrl=L2_LOAD,
+                    )
+                    run_head_vf(
+                        pp,
+                        g,
+                        s_in,
+                        s_out,
+                        q_ub,
+                        k_ub,
+                        v_ub,
+                        z_ub,
+                        y_head_ub,
+                        dec_ub,
+                        beta_ub,
+                        o_ub,
+                        nw_ub,
+                        norm_eps_s,
+                    )
+                    T.copy(
+                        s_out,
+                        SSMState_out[slot, hv0 + g, 0:d, 0:d],
+                        l2_cache_ctrl=L2_STORE,
+                    )
+                    T.copy(
+                        y_head_ub,
+                        Out[b_idx, (hv0 + g) * d : (hv0 + g + 1) * d],
+                        l2_cache_ctrl=L2_SMALL_ST,
+                    )
+                else:
+                    with T.SimdVF():
+                        m32 = S.pset(32, "PAT_ALL")
+                        zb = S.vcvt(
+                            S.vdup(T.float32(0.0), "float32", m32), "bfloat16", m32
+                        )
+                        S.vsts(y_head_ub[0], zb, m32, "PK_B32")
+                        S.vsts(y_head_ub[VL], zb, m32, "PK_B32")
+                    T.copy(
+                        y_head_ub,
+                        Out[b_idx, (hv0 + g) * d : (hv0 + g + 1) * d],
+                        l2_cache_ctrl=L2_SMALL_ST,
+                    )
 
     return tilelang.compile(main, target="ascend")
 

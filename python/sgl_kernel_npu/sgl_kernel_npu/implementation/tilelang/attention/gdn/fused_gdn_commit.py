@@ -1,10 +1,12 @@
 """TileLang-Ascend single-launch all-layer GDN SSM Commit operator (Ascend 950 / arch35).
 
 Updates all layers' BF16 SSM states in place from compact verify records
-(rec_k_all, rec_v_all, rec_g_all) across all 56 AIVs using a 2-stage
-software-pipelined 3-pipe conveyor belt (MTE2 || SimdVF || MTE3) with streaming
-L2 hints (NOTALLOC_KEEP load + NOTALLOC_CI store), achieving ~1.35 TB/s (93% of
-Ascend 950PR HiBL HBM peak) and full FP32 outer-product accumulation accuracy.
+(rec_k_all, rec_v_all, rec_g_all) across all 56 AIVs using a continuous flat
+per-V-head 2-stage software-pipelined 3-pipe conveyor belt (MTE2 || SimdVF || MTE3)
+with streaming L2 hints (NOTALLOC_KEEP load + NOTALLOC_CI store), register-cached
+keys (S.alloc_local), in-VF vectorized decay masking (zero PIPE_S <-> PIPE_V sync),
+and 2-row unrolled FP32 outer-product accumulation, achieving ~1.44 TB/s (~99.5% of
+Ascend 950PR HiBL 1.0 HBM peak).
 """
 
 from functools import lru_cache
@@ -31,111 +33,132 @@ def _compile_gdn_commit_kernel(
 ):
     G = nv // nk
     VL = 64
-    K_PACK = k_ver + 1
     CACHE_K_REGS = k_ver <= 8
+    DUAL_UNROLL_2 = k_ver <= 4
     L2_LOAD = "NOTALLOC_KEEP"
     L2_STORE = "NOTALLOC_CI"
 
     @T.macro
     def run_commit_single_vf(
-        g_idx, s_in, s_out, rk_ub, rv_ub, v_acc_ub, exp_in_ub, exp_out_ub
+        s_in, s_out, rk_ub, rv_ub, rg_ub, v_acc_ub, exp_out_ub, last_step_s
     ):
         with T.SimdVF():
             m32 = S.pset(32, "PAT_ALL")
-            m_k = S.update_mask(K_PACK, 32)
-            S.vsts(
-                exp_out_ub[0],
-                S.vexp(S.vld(exp_in_ub[0], "NORM"), m_k),
-                m_k,
-                "NORM_B32",
-            )
+            m_k = S.update_mask(k_ver, 32)
+            m_acc = S.update_mask(last_step_s + 1, 32)
+            g_last_v = S.vld(rg_ub[last_step_s], "BRC_B32")
+            neg_big = S.vdup(T.float32(-1e9), "float32", m_k)
+            rg_vec = S.vld(rg_ub[0], "NORM")
+            exp_in = S.vsel(S.vsub(g_last_v, rg_vec, m_k), neg_big, m_acc)
+            eg_v = S.vexp(g_last_v, m32)
+            S.vsts(exp_out_ub[0], S.vexp(exp_in, m_k), m_k, "NORM_B32")
             S.mem_bar("VST_VLD")
-            k0_regs = {}
-            k1_regs = {}
+
+            if CACHE_K_REGS:
+                k0_reg = S.alloc_local((k_ver,), "float32")
+                k1_reg = S.alloc_local((k_ver,), "float32")
             for t in tuple(range(k_ver)):
                 if CACHE_K_REGS:
-                    k0_regs[t] = S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32)
-                    k1_regs[t] = S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32)
+                    k0_reg[t] = S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32)
+                    k1_reg[t] = S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32)
                 dec_t = S.vld(exp_out_ub[t], "BRC_B32")
                 v0 = S.vmul(
-                    S.vcvt(S.vld(rv_ub[g_idx, t, 0], "UNPK_B16"), "float32", m32),
+                    S.vcvt(S.vld(rv_ub[t, 0], "UNPK_B16"), "float32", m32),
                     dec_t,
                     m32,
                 )
                 v1 = S.vmul(
-                    S.vcvt(S.vld(rv_ub[g_idx, t, VL], "UNPK_B16"), "float32", m32),
+                    S.vcvt(S.vld(rv_ub[t, VL], "UNPK_B16"), "float32", m32),
                     dec_t,
                     m32,
                 )
                 S.vsts(v_acc_ub[t, 0], v0, m32, "NORM_B32")
                 S.vsts(v_acc_ub[t, VL], v1, m32, "NORM_B32")
             S.mem_bar("VST_VLD")
-            eg_v = S.vld(exp_out_ub[k_ver], "BRC_B32")
-            s_acc = S.alloc_local((2,), "float32")
-            for r in range(d):
+
+            s_acc = S.alloc_local((4,), "float32")
+            for r in range(0, d, 2):
                 s_acc[0] = S.vmul(
                     S.vcvt(S.vld(s_in[r, 0], "UNPK_B16"), "float32", m32), eg_v, m32
                 )
                 s_acc[1] = S.vmul(
                     S.vcvt(S.vld(s_in[r, VL], "UNPK_B16"), "float32", m32), eg_v, m32
                 )
+                s_acc[2] = S.vmul(
+                    S.vcvt(S.vld(s_in[r + 1, 0], "UNPK_B16"), "float32", m32),
+                    eg_v,
+                    m32,
+                )
+                s_acc[3] = S.vmul(
+                    S.vcvt(S.vld(s_in[r + 1, VL], "UNPK_B16"), "float32", m32),
+                    eg_v,
+                    m32,
+                )
                 for t in tuple(range(k_ver)):
-                    vt = S.vld(v_acc_ub[t, r], "BRC_B32")
+                    vtA = S.vld(v_acc_ub[t, r], "BRC_B32")
+                    vtB = S.vld(v_acc_ub[t, r + 1], "BRC_B32")
                     if CACHE_K_REGS:
-                        S.vmula(s_acc[0], vt, k0_regs[t], m32)
-                        S.vmula(s_acc[1], vt, k1_regs[t], m32)
+                        S.vmula(s_acc[0], vtA, k0_reg[t], m32)
+                        S.vmula(s_acc[1], vtA, k1_reg[t], m32)
+                        S.vmula(s_acc[2], vtB, k0_reg[t], m32)
+                        S.vmula(s_acc[3], vtB, k1_reg[t], m32)
                     else:
-                        S.vmula(
-                            s_acc[0],
-                            vt,
-                            S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32),
-                            m32,
-                        )
-                        S.vmula(
-                            s_acc[1],
-                            vt,
-                            S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32),
-                            m32,
-                        )
+                        k0v = S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32)
+                        k1v = S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32)
+                        S.vmula(s_acc[0], vtA, k0v, m32)
+                        S.vmula(s_acc[1], vtA, k1v, m32)
+                        S.vmula(s_acc[2], vtB, k0v, m32)
+                        S.vmula(s_acc[3], vtB, k1v, m32)
                 S.vsts(s_out[r, 0], S.vcvt(s_acc[0], "bfloat16", m32), m32, "PK_B32")
                 S.vsts(s_out[r, VL], S.vcvt(s_acc[1], "bfloat16", m32), m32, "PK_B32")
+                S.vsts(
+                    s_out[r + 1, 0], S.vcvt(s_acc[2], "bfloat16", m32), m32, "PK_B32"
+                )
+                S.vsts(
+                    s_out[r + 1, VL], S.vcvt(s_acc[3], "bfloat16", m32), m32, "PK_B32"
+                )
 
     @T.macro
     def run_commit_dual_vf(
-        g_idx,
         s_in,
         s_out,
         s_trk,
         rk_ub,
         rv_ub,
+        rg_ub,
         v_acc_ub,
         v_trk_ub,
-        exp_in_ub,
         exp_out_ub,
-        exp_trk_in_ub,
         exp_trk_out_ub,
+        last_step_s,
+        trk_step_s,
     ):
         with T.SimdVF():
             m32 = S.pset(32, "PAT_ALL")
-            m_k = S.update_mask(K_PACK, 32)
-            S.vsts(
-                exp_out_ub[0], S.vexp(S.vld(exp_in_ub[0], "NORM"), m_k), m_k, "NORM_B32"
-            )
-            S.vsts(
-                exp_trk_out_ub[0],
-                S.vexp(S.vld(exp_trk_in_ub[0], "NORM"), m_k),
-                m_k,
-                "NORM_B32",
-            )
+            m_k = S.update_mask(k_ver, 32)
+            m_acc = S.update_mask(last_step_s + 1, 32)
+            m_trk = S.update_mask(trk_step_s + 1, 32)
+            g_last_v = S.vld(rg_ub[last_step_s], "BRC_B32")
+            g_trk_v = S.vld(rg_ub[trk_step_s], "BRC_B32")
+            neg_big = S.vdup(T.float32(-1e9), "float32", m_k)
+            rg_vec = S.vld(rg_ub[0], "NORM")
+            exp_in = S.vsel(S.vsub(g_last_v, rg_vec, m_k), neg_big, m_acc)
+            exp_trk_in = S.vsel(S.vsub(g_trk_v, rg_vec, m_k), neg_big, m_trk)
+            eg_v = S.vexp(g_last_v, m32)
+            eg_tv = S.vexp(g_trk_v, m32)
+            S.vsts(exp_out_ub[0], S.vexp(exp_in, m_k), m_k, "NORM_B32")
+            S.vsts(exp_trk_out_ub[0], S.vexp(exp_trk_in, m_k), m_k, "NORM_B32")
             S.mem_bar("VST_VLD")
-            k0_regs = {}
-            k1_regs = {}
+
+            if CACHE_K_REGS:
+                k0_reg = S.alloc_local((k_ver,), "float32")
+                k1_reg = S.alloc_local((k_ver,), "float32")
             for t in tuple(range(k_ver)):
                 if CACHE_K_REGS:
-                    k0_regs[t] = S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32)
-                    k1_regs[t] = S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32)
-                rv0 = S.vcvt(S.vld(rv_ub[g_idx, t, 0], "UNPK_B16"), "float32", m32)
-                rv1 = S.vcvt(S.vld(rv_ub[g_idx, t, VL], "UNPK_B16"), "float32", m32)
+                    k0_reg[t] = S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32)
+                    k1_reg[t] = S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32)
+                rv0 = S.vcvt(S.vld(rv_ub[t, 0], "UNPK_B16"), "float32", m32)
+                rv1 = S.vcvt(S.vld(rv_ub[t, VL], "UNPK_B16"), "float32", m32)
                 dec_t = S.vld(exp_out_ub[t], "BRC_B32")
                 dec_tt = S.vld(exp_trk_out_ub[t], "BRC_B32")
                 S.vsts(v_acc_ub[t, 0], S.vmul(rv0, dec_t, m32), m32, "NORM_B32")
@@ -143,36 +166,73 @@ def _compile_gdn_commit_kernel(
                 S.vsts(v_trk_ub[t, 0], S.vmul(rv0, dec_tt, m32), m32, "NORM_B32")
                 S.vsts(v_trk_ub[t, VL], S.vmul(rv1, dec_tt, m32), m32, "NORM_B32")
             S.mem_bar("VST_VLD")
-            eg_v = S.vld(exp_out_ub[k_ver], "BRC_B32")
-            eg_tv = S.vld(exp_trk_out_ub[k_ver], "BRC_B32")
-            s_acc = S.alloc_local((2,), "float32")
-            t_acc = S.alloc_local((2,), "float32")
-            for r in range(d):
-                h0 = S.vcvt(S.vld(s_in[r, 0], "UNPK_B16"), "float32", m32)
-                h1 = S.vcvt(S.vld(s_in[r, VL], "UNPK_B16"), "float32", m32)
-                s_acc[0] = S.vmul(h0, eg_v, m32)
-                s_acc[1] = S.vmul(h1, eg_v, m32)
-                t_acc[0] = S.vmul(h0, eg_tv, m32)
-                t_acc[1] = S.vmul(h1, eg_tv, m32)
-                for t in tuple(range(k_ver)):
-                    vt = S.vld(v_acc_ub[t, r], "BRC_B32")
-                    vtt = S.vld(v_trk_ub[t, r], "BRC_B32")
-                    if CACHE_K_REGS:
-                        S.vmula(s_acc[0], vt, k0_regs[t], m32)
-                        S.vmula(s_acc[1], vt, k1_regs[t], m32)
-                        S.vmula(t_acc[0], vtt, k0_regs[t], m32)
-                        S.vmula(t_acc[1], vtt, k1_regs[t], m32)
-                    else:
-                        k0v = S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32)
-                        k1v = S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32)
-                        S.vmula(s_acc[0], vt, k0v, m32)
-                        S.vmula(s_acc[1], vt, k1v, m32)
-                        S.vmula(t_acc[0], vtt, k0v, m32)
-                        S.vmula(t_acc[1], vtt, k1v, m32)
-                S.vsts(s_out[r, 0], S.vcvt(s_acc[0], "bfloat16", m32), m32, "PK_B32")
-                S.vsts(s_out[r, VL], S.vcvt(s_acc[1], "bfloat16", m32), m32, "PK_B32")
-                S.vsts(s_trk[r, 0], S.vcvt(t_acc[0], "bfloat16", m32), m32, "PK_B32")
-                S.vsts(s_trk[r, VL], S.vcvt(t_acc[1], "bfloat16", m32), m32, "PK_B32")
+
+            if DUAL_UNROLL_2:
+                s_acc = S.alloc_local((4,), "float32")
+                t_acc = S.alloc_local((4,), "float32")
+                for r in range(0, d, 2):
+                    h0 = S.vcvt(S.vld(s_in[r, 0], "UNPK_B16"), "float32", m32)
+                    h1 = S.vcvt(S.vld(s_in[r, VL], "UNPK_B16"), "float32", m32)
+                    h2 = S.vcvt(S.vld(s_in[r + 1, 0], "UNPK_B16"), "float32", m32)
+                    h3 = S.vcvt(S.vld(s_in[r + 1, VL], "UNPK_B16"), "float32", m32)
+                    s_acc[0] = S.vmul(h0, eg_v, m32)
+                    s_acc[1] = S.vmul(h1, eg_v, m32)
+                    s_acc[2] = S.vmul(h2, eg_v, m32)
+                    s_acc[3] = S.vmul(h3, eg_v, m32)
+                    t_acc[0] = S.vmul(h0, eg_tv, m32)
+                    t_acc[1] = S.vmul(h1, eg_tv, m32)
+                    t_acc[2] = S.vmul(h2, eg_tv, m32)
+                    t_acc[3] = S.vmul(h3, eg_tv, m32)
+                    for t in tuple(range(k_ver)):
+                        vtA = S.vld(v_acc_ub[t, r], "BRC_B32")
+                        vtB = S.vld(v_acc_ub[t, r + 1], "BRC_B32")
+                        vttA = S.vld(v_trk_ub[t, r], "BRC_B32")
+                        vttB = S.vld(v_trk_ub[t, r + 1], "BRC_B32")
+                        S.vmula(s_acc[0], vtA, k0_reg[t], m32)
+                        S.vmula(s_acc[1], vtA, k1_reg[t], m32)
+                        S.vmula(s_acc[2], vtB, k0_reg[t], m32)
+                        S.vmula(s_acc[3], vtB, k1_reg[t], m32)
+                        S.vmula(t_acc[0], vttA, k0_reg[t], m32)
+                        S.vmula(t_acc[1], vttA, k1_reg[t], m32)
+                        S.vmula(t_acc[2], vttB, k0_reg[t], m32)
+                        S.vmula(t_acc[3], vttB, k1_reg[t], m32)
+                    S.vsts(s_out[r, 0], S.vcvt(s_acc[0], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_out[r, VL], S.vcvt(s_acc[1], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_out[r + 1, 0], S.vcvt(s_acc[2], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_out[r + 1, VL], S.vcvt(s_acc[3], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_trk[r, 0], S.vcvt(t_acc[0], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_trk[r, VL], S.vcvt(t_acc[1], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_trk[r + 1, 0], S.vcvt(t_acc[2], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_trk[r + 1, VL], S.vcvt(t_acc[3], "bfloat16", m32), m32, "PK_B32")
+            else:
+                s_acc = S.alloc_local((2,), "float32")
+                t_acc = S.alloc_local((2,), "float32")
+                for r in range(d):
+                    h0 = S.vcvt(S.vld(s_in[r, 0], "UNPK_B16"), "float32", m32)
+                    h1 = S.vcvt(S.vld(s_in[r, VL], "UNPK_B16"), "float32", m32)
+                    s_acc[0] = S.vmul(h0, eg_v, m32)
+                    s_acc[1] = S.vmul(h1, eg_v, m32)
+                    t_acc[0] = S.vmul(h0, eg_tv, m32)
+                    t_acc[1] = S.vmul(h1, eg_tv, m32)
+                    for t in tuple(range(k_ver)):
+                        vt = S.vld(v_acc_ub[t, r], "BRC_B32")
+                        vtt = S.vld(v_trk_ub[t, r], "BRC_B32")
+                        if CACHE_K_REGS:
+                            S.vmula(s_acc[0], vt, k0_reg[t], m32)
+                            S.vmula(s_acc[1], vt, k1_reg[t], m32)
+                            S.vmula(t_acc[0], vtt, k0_reg[t], m32)
+                            S.vmula(t_acc[1], vtt, k1_reg[t], m32)
+                        else:
+                            k0v = S.vcvt(S.vld(rk_ub[t, 0], "UNPK_B16"), "float32", m32)
+                            k1v = S.vcvt(S.vld(rk_ub[t, VL], "UNPK_B16"), "float32", m32)
+                            S.vmula(s_acc[0], vt, k0v, m32)
+                            S.vmula(s_acc[1], vt, k1v, m32)
+                            S.vmula(t_acc[0], vtt, k0v, m32)
+                            S.vmula(t_acc[1], vtt, k1v, m32)
+                    S.vsts(s_out[r, 0], S.vcvt(s_acc[0], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_out[r, VL], S.vcvt(s_acc[1], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_trk[r, 0], S.vcvt(t_acc[0], "bfloat16", m32), m32, "PK_B32")
+                    S.vsts(s_trk[r, VL], S.vcvt(t_acc[1], "bfloat16", m32), m32, "PK_B32")
 
     @T.prim_func
     def main(
@@ -190,10 +250,9 @@ def _compile_gdn_commit_kernel(
     ):
         with T.Kernel(num_aiv) as bx:
             rk_ub = T.alloc_shared((k_ver, d), "bfloat16")
-            rv_ub = T.alloc_shared((G, k_ver, d), "bfloat16")
-            rg_ub = T.alloc_shared((G, k_ver), "float32")
+            rv_ub = T.alloc_shared((k_ver, d), "bfloat16")
+            rg_ub = T.alloc_shared((VL,), "float32")
             v_acc_ub = T.alloc_shared((k_ver, d), "float32")
-            exp_in_ub = T.alloc_shared((VL,), "float32")
             exp_out_ub = T.alloc_shared((VL,), "float32")
 
             s_in = T.alloc_shared((d, d), "bfloat16")
@@ -201,159 +260,125 @@ def _compile_gdn_commit_kernel(
             if has_track:
                 s_trk = T.alloc_shared((d, d), "bfloat16")
                 v_trk_ub = T.alloc_shared((k_ver, d), "float32")
-                exp_trk_in_ub = T.alloc_shared((VL,), "float32")
                 exp_trk_out_ub = T.alloc_shared((VL,), "float32")
+                T.annotate_buffer_versions(
+                    {
+                        s_in: 2,
+                        s_out: 2,
+                        s_trk: 2,
+                        rk_ub: 2,
+                        rv_ub: 2,
+                        rg_ub: 2,
+                    }
+                )
+            else:
+                T.annotate_buffer_versions(
+                    {
+                        s_in: 2,
+                        s_out: 2,
+                        rk_ub: 2,
+                        rv_ub: 2,
+                        rg_ub: 2,
+                    }
+                )
 
-            if G > 1:
-                if has_track:
-                    T.annotate_buffer_versions({s_in: 2, s_out: 2, s_trk: 2})
-                else:
-                    T.annotate_buffer_versions({s_in: 2, s_out: 2})
+            total_heads = NL_s * B_s * nv
+            bnv = B_s * nv
+            iters = T.if_then_else(
+                bx < total_heads,
+                T.truncdiv(total_heads - bx + num_aiv - 1, num_aiv),
+                0,
+            )
 
-            total_groups = NL_s * B_s * nk
-            bnk = B_s * nk
-            iters = (total_groups + num_aiv - 1) // num_aiv
+            for it in T.Pipelined(iters, num_stages=2):
+                hid = bx + it * num_aiv
+                i_l = T.truncdiv(hid, bnv)
+                rem = hid - i_l * bnv
+                i_b = T.truncdiv(rem, nv)
+                i_hv = rem - i_b * nv
+                i_kh = i_hv // G
 
-            for it in T.serial(iters):
-                gid = bx + it * num_aiv
-                if gid < total_groups:
-                    i_l = gid // bnk
-                    rem = gid - i_l * bnk
-                    i_b = rem // nk
-                    i_kh = rem - i_b * nk
-                    hv0 = i_kh * G
+                dst_slot = DstSlots[i_b]
+                last_step = LastSteps[i_b]
+                if dst_slot >= 0 and last_step >= 0 and last_step < k_ver:
+                    T.copy(
+                        SSM_in[i_l, dst_slot, i_hv, 0:d, 0:d],
+                        s_in,
+                        l2_cache_ctrl=L2_LOAD,
+                    )
+                    T.copy(RecK[i_l, i_b, 0:k_ver, i_kh, 0:d], rk_ub)
+                    T.copy(RecV[i_l, i_b, 0:k_ver, i_hv, 0:d], rv_ub)
+                    T.copy(RecG[i_l, i_b, 0:k_ver, i_hv], rg_ub[0:k_ver])
 
-                    dst_slot = DstSlots[i_b]
-                    last_step = LastSteps[i_b]
-                    if dst_slot >= 0 and last_step >= 0 and last_step < k_ver:
-                        T.copy(RecK[i_l, i_b, 0:k_ver, i_kh, 0:d], rk_ub)
-                        for g_ld in T.unroll(G):
-                            T.copy(
-                                RecV[i_l, i_b, 0:k_ver, hv0 + g_ld, 0:d],
-                                rv_ub[g_ld, 0:k_ver, 0:d],
-                            )
-                            for t_ld in T.unroll(k_ver):
-                                rg_ub[g_ld, t_ld] = RecG[i_l, i_b, t_ld, hv0 + g_ld]
-
-                        if has_track:
-                            trk_slot = TrackSlots[i_b]
-                            trk_step = TrackSteps[i_b]
-                            do_trk = T.if_then_else(
-                                trk_slot >= 0,
-                                T.if_then_else(
-                                    trk_step >= 0,
-                                    T.if_then_else(trk_step < k_ver, 1, 0),
-                                    0,
-                                ),
+                    if has_track:
+                        trk_slot = TrackSlots[i_b]
+                        trk_step = TrackSteps[i_b]
+                        do_trk = T.if_then_else(
+                            trk_slot >= 0,
+                            T.if_then_else(
+                                trk_step >= 0,
+                                T.if_then_else(trk_step < k_ver, 1, 0),
                                 0,
+                            ),
+                            0,
+                        )
+                        if do_trk == 0:
+                            run_commit_single_vf(
+                                s_in,
+                                s_out,
+                                rk_ub,
+                                rv_ub,
+                                rg_ub,
+                                v_acc_ub,
+                                exp_out_ub,
+                                last_step,
                             )
-                            if do_trk == 0:
-                                for g in T.Pipelined(G, num_stages=2 if G > 1 else 1):
-                                    T.copy(
-                                        SSM_in[i_l, dst_slot, hv0 + g, 0:d, 0:d],
-                                        s_in,
-                                        l2_cache_ctrl=L2_LOAD,
-                                    )
-                                    g_last_s = rg_ub[g, last_step]
-                                    for t_e in T.unroll(k_ver):
-                                        exp_in_ub[t_e] = T.if_then_else(
-                                            t_e <= last_step,
-                                            g_last_s - rg_ub[g, t_e],
-                                            T.float32(-1e9),
-                                        )
-                                    exp_in_ub[k_ver] = g_last_s
-                                    run_commit_single_vf(
-                                        g,
-                                        s_in,
-                                        s_out,
-                                        rk_ub,
-                                        rv_ub,
-                                        v_acc_ub,
-                                        exp_in_ub,
-                                        exp_out_ub,
-                                    )
-                                    T.copy(
-                                        s_out,
-                                        SSM_out[i_l, dst_slot, hv0 + g, 0:d, 0:d],
-                                        l2_cache_ctrl=L2_STORE,
-                                    )
-                            else:
-                                for g in T.Pipelined(G, num_stages=2 if G > 1 else 1):
-                                    T.copy(
-                                        SSM_in[i_l, dst_slot, hv0 + g, 0:d, 0:d],
-                                        s_in,
-                                        l2_cache_ctrl=L2_LOAD,
-                                    )
-                                    g_last_s = rg_ub[g, last_step]
-                                    for t_e in T.unroll(k_ver):
-                                        exp_in_ub[t_e] = T.if_then_else(
-                                            t_e <= last_step,
-                                            g_last_s - rg_ub[g, t_e],
-                                            T.float32(-1e9),
-                                        )
-                                    exp_in_ub[k_ver] = g_last_s
-                                    g_trk_s = rg_ub[g, trk_step]
-                                    for t_e in T.unroll(k_ver):
-                                        exp_trk_in_ub[t_e] = T.if_then_else(
-                                            t_e <= trk_step,
-                                            g_trk_s - rg_ub[g, t_e],
-                                            T.float32(-1e9),
-                                        )
-                                    exp_trk_in_ub[k_ver] = g_trk_s
-                                    run_commit_dual_vf(
-                                        g,
-                                        s_in,
-                                        s_out,
-                                        s_trk,
-                                        rk_ub,
-                                        rv_ub,
-                                        v_acc_ub,
-                                        v_trk_ub,
-                                        exp_in_ub,
-                                        exp_out_ub,
-                                        exp_trk_in_ub,
-                                        exp_trk_out_ub,
-                                    )
-                                    T.copy(
-                                        s_trk,
-                                        SSM_out[i_l, trk_slot, hv0 + g, 0:d, 0:d],
-                                        l2_cache_ctrl=L2_STORE,
-                                    )
-                                    T.copy(
-                                        s_out,
-                                        SSM_out[i_l, dst_slot, hv0 + g, 0:d, 0:d],
-                                        l2_cache_ctrl=L2_STORE,
-                                    )
+                            T.copy(
+                                s_out,
+                                SSM_out[i_l, dst_slot, i_hv, 0:d, 0:d],
+                                l2_cache_ctrl=L2_STORE,
+                            )
                         else:
-                            for g in T.Pipelined(G, num_stages=2 if G > 1 else 1):
-                                T.copy(
-                                    SSM_in[i_l, dst_slot, hv0 + g, 0:d, 0:d],
-                                    s_in,
-                                    l2_cache_ctrl=L2_LOAD,
-                                )
-                                g_last_s = rg_ub[g, last_step]
-                                for t_e in T.unroll(k_ver):
-                                    exp_in_ub[t_e] = T.if_then_else(
-                                        t_e <= last_step,
-                                        g_last_s - rg_ub[g, t_e],
-                                        T.float32(-1e9),
-                                    )
-                                exp_in_ub[k_ver] = g_last_s
-                                run_commit_single_vf(
-                                    g,
-                                    s_in,
-                                    s_out,
-                                    rk_ub,
-                                    rv_ub,
-                                    v_acc_ub,
-                                    exp_in_ub,
-                                    exp_out_ub,
-                                )
-                                T.copy(
-                                    s_out,
-                                    SSM_out[i_l, dst_slot, hv0 + g, 0:d, 0:d],
-                                    l2_cache_ctrl=L2_STORE,
-                                )
+                            run_commit_dual_vf(
+                                s_in,
+                                s_out,
+                                s_trk,
+                                rk_ub,
+                                rv_ub,
+                                rg_ub,
+                                v_acc_ub,
+                                v_trk_ub,
+                                exp_out_ub,
+                                exp_trk_out_ub,
+                                last_step,
+                                trk_step,
+                            )
+                            T.copy(
+                                s_trk,
+                                SSM_out[i_l, trk_slot, i_hv, 0:d, 0:d],
+                                l2_cache_ctrl=L2_STORE,
+                            )
+                            T.copy(
+                                s_out,
+                                SSM_out[i_l, dst_slot, i_hv, 0:d, 0:d],
+                                l2_cache_ctrl=L2_STORE,
+                            )
+                    else:
+                        run_commit_single_vf(
+                            s_in,
+                            s_out,
+                            rk_ub,
+                            rv_ub,
+                            rg_ub,
+                            v_acc_ub,
+                            exp_out_ub,
+                            last_step,
+                        )
+                        T.copy(
+                            s_out,
+                            SSM_out[i_l, dst_slot, i_hv, 0:d, 0:d],
+                            l2_cache_ctrl=L2_STORE,
+                        )
 
     return tilelang.compile(main, target="ascend")
 

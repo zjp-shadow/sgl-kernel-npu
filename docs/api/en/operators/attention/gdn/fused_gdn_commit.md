@@ -6,12 +6,12 @@
 | --- | --- | --- |
 | `triton` | Unsupported | Supported |
 | `torch_native` | Unverified | Supported |
-| `tilelang` | Not implemented | Not implemented |
+| `tilelang` | Unsupported | Supported |
 | `ascendc` | Not implemented | Not implemented |
 
 ## Signature
 
-The default option is `auto`, registered to the same entry point as `triton` on `Generation.ARCH35`.
+The default option is `auto`, which selects `tilelang` on `Generation.ARCH35` when TileLang-Ascend is available (unless disabled via `SGL_NPU_DISABLE_TILELANG=1` or `SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG=1`), falling back transparently to `triton`.
 
 ```python
 from sgl_kernel_npu.operators.attention.gdn import fused_gdn_commit
@@ -49,11 +49,15 @@ When `track_slots` and `track_steps` are provided, also snapshots the intermedia
 | `last_steps` | `torch.Tensor` | `[B]` | Integer | Required | Accepted step indices in `[0, K_VER - 1]` (`< 0` skips). |
 | `track_slots` | `torch.Tensor` or `None` | `[B]` | Integer | `None` | Optional Radix checkpoint slot indices (`< 0` skips). |
 | `track_steps` | `torch.Tensor` or `None` | `[B]` | Integer | `None` | Optional Radix checkpoint step indices (`< 0` skips). |
-| `impl` | `str` | — | — | `"auto"` | Keyword-only; `"auto"`, `"triton"` (`ARCH35` only), or `"torch_native"`. |
+| `impl` | `str` | — | — | `"auto"` | Keyword-only; `"auto"`, `"tilelang"` (`ARCH35` only), `"triton"` (`ARCH35` only), or `"torch_native"`. |
 
 | Return value | Type | Shape | Dtype | Description and constraints |
 | --- | --- | --- | --- | --- |
 | `result` | `torch.Tensor` | `[L, num_slots, NV, 128, 128]` | `torch.bfloat16` | Original `ssm_states_all` alias updated in place. |
+
+## tilelang backend
+
+- Registered for `Generation.ARCH35` (Ascend 950). Launches 56 AIVs with a continuous flat per-V-head 2-stage software pipeline (`MTE2 || SimdVF || MTE3`), register-cached keys, in-VF vectorized decay masking, 2-row unrolled FP32 outer-product accumulation, and streaming L2 hints (`NOTALLOC_KEEP` / `NOTALLOC_CI`).
 
 ## triton backend
 

@@ -6,9 +6,12 @@ into ONE MixedKernel (28 AIC + 56 AIV) with a 3-stage cross-core software pipeli
   2. Q/K L2 normalization + cumulative log-decay (RecG) + beta = sigmoid(b)
   3. Single 64-lane batched S.vexp + zero-membar SSA-register WY inverse T = (I + L)^{-1}
   4. Pipelined Cube GEMM (28 AIC) streaming SSMState with NOTALLOC_KEEP into zero-origin L0C
-     overlapped with AIV Phase2b/RMSNorm(step-2) and Phase1/WY(step)
-  5. Fused Gated RMSNorm output: RMSNorm(o, norm_weight, norm_eps) * gate(z) (silu/swish/sigmoid)
-  6. Compact verify records (RecK, RecV, RecG) written directly into FusedGDNVerifyWorkspace
+     overlapped with AIV Phase2b/RMSNorm(step-2) and Phase1/WY(step), with per-block exact
+     iteration counts (zero tail-wave idle AIC HBM traffic)
+  5. Register-resident vnew + hardware SFU division (precision="ftz_true") + fused Gated
+     RMSNorm output: RMSNorm(o, norm_weight, norm_eps) * gate(z) (silu/swish/sigmoid)
+  6. Compact verify records (RecK, RecV, RecG) and Out/ConvState stored with NORMAL_FV L2
+     policy (eliminating sub-cache-line NOTALLOC_CI write invalidation stalls on RecG)
 """
 
 from functools import lru_cache
@@ -56,6 +59,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
         k_ver + N_STRICT
     )  # G <= 4, k_ver <= 4 => G * PER_HEAD_EXP <= 40 <= VL
     L2_LOAD = "NOTALLOC_KEEP"
+    L2_STORE = "NORMAL_FV"
 
     @T.prim_func
     def main(
@@ -127,7 +131,6 @@ def _compile_gdn_verify_rmsnorm_kernel(
             wq_ub = T.alloc_shared((BR, d), "bfloat16")
             whqh_all_ub = T.alloc_shared((G, BR, d), "float32")
 
-            vnew_ub = T.alloc_shared((k_ver, d), "float32")
             rv_ub = T.alloc_shared((k_ver, GD), "bfloat16")
             y_ub = T.alloc_shared((k_ver, GD), "bfloat16")
 
@@ -139,15 +142,22 @@ def _compile_gdn_verify_rmsnorm_kernel(
                     S.vsts(wq_ub[rr, VL], zb, m32, "PK_B32")
 
             total_groups = B_s * nk
-            iters = (total_groups + NUM_AIV - 1) // NUM_AIV
+            # Exact per-block iteration count eliminates wasted tail-wave AIC HBM traffic
+            # while keeping each (AIC, AIV0, AIV1) triad's intra-core sync 100% matched.
+            iters = T.if_then_else(
+                bx * 2 < total_groups,
+                T.truncdiv(total_groups - bx * 2 + NUM_AIV - 1, NUM_AIV),
+                0,
+            )
+            n_steps = T.if_then_else(iters > 0, iters + 2, 0)
 
-            for step in T.serial(iters + 2):
+            for step in T.serial(n_steps):
                 # ================= STEP 1 (AIC): Cube GEMMs for it = step - 1 =================
                 if step >= 1 and step <= iters:
                     it_c = step - 1
                     gid0_c = bx * 2 + it_c * NUM_AIV
                     gid1_c = gid0_c + 1
-                    b0_c = T.min(gid0_c // nk, B_s - 1)
+                    b0_c = T.min(T.truncdiv(gid0_c, nk), B_s - 1)
                     hk0_c = gid0_c % nk
                     sl0_raw = CacheIdx[b0_c]
                     sl0_c = T.if_then_else(
@@ -156,7 +166,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                         0,
                     )
 
-                    b1_c = T.min(gid1_c // nk, B_s - 1)
+                    b1_c = T.min(T.truncdiv(gid1_c, nk), B_s - 1)
                     hk1_c = gid1_c % nk
                     sl1_raw = CacheIdx[b1_c]
                     sl1_c = T.if_then_else(
@@ -207,7 +217,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                     pp_e = it_e & 1
                     gid_e = bx * 2 + it_e * NUM_AIV + sid
                     if gid_e < total_groups:
-                        b_e = gid_e // nk
+                        b_e = T.truncdiv(gid_e, nk)
                         hk_e = gid_e % nk
                         hv0_e = hk_e * G
                         tok0_e = b_e * k_ver
@@ -236,9 +246,11 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                     nw0 = S.vld(nw_ub[0], "NORM")
                                     nw1 = S.vld(nw_ub[VL], "NORM")
                                 o_acc = S.alloc_local((2,), "float32")
+                                vn0_reg = S.alloc_local((k_ver,), "float32")
+                                vn1_reg = S.alloc_local((k_ver,), "float32")
                                 for gi in tuple(range(G)):
                                     base_v = gi * d
-                                    for t in T.unroll(k_ver):
+                                    for t in tuple(range(k_ver)):
                                         vn0 = S.vsub(
                                             S.vld(u_pp[pp_e, gi, t, 0], "NORM"),
                                             S.vld(
@@ -255,8 +267,8 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             ),
                                             m32,
                                         )
-                                        S.vsts(vnew_ub[t, 0], vn0, m32, "NORM_B32")
-                                        S.vsts(vnew_ub[t, VL], vn1, m32, "NORM_B32")
+                                        vn0_reg[t] = vn0
+                                        vn1_reg[t] = vn1
                                         S.vsts(
                                             rv_ub[t, base_v],
                                             S.vcvt(vn0, "bfloat16", m32),
@@ -269,8 +281,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             m32,
                                             "PK_B32",
                                         )
-                                    S.mem_bar("VST_VLD")
-                                    for t in T.unroll(k_ver):
+                                    for t in tuple(range(k_ver)):
                                         eg_t = S.vld(eg_pp[pp_e, gi, t], "BRC_B32")
                                         o_acc[0] = S.vmul(
                                             S.vld(
@@ -286,22 +297,12 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             eg_t,
                                             m32,
                                         )
-                                        for j_t in T.unroll(t + 1):
+                                        for j_t in tuple(range(t + 1)):
                                             aij = S.vld(
                                                 A_pp[pp_e, gi, t, j_t], "BRC_B32"
                                             )
-                                            S.vmula(
-                                                o_acc[0],
-                                                S.vld(vnew_ub[j_t, 0], "NORM"),
-                                                aij,
-                                                m32,
-                                            )
-                                            S.vmula(
-                                                o_acc[1],
-                                                S.vld(vnew_ub[j_t, VL], "NORM"),
-                                                aij,
-                                                m32,
-                                            )
+                                            S.vmula(o_acc[0], vn0_reg[j_t], aij, m32)
+                                            S.vmula(o_acc[1], vn1_reg[j_t], aij, m32)
                                         o0 = S.vmuls(o_acc[0], scale_s, m32)
                                         o1 = S.vmuls(o_acc[1], scale_s, m32)
                                         sq = S.vcadd(
@@ -318,7 +319,13 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             m32,
                                         )
                                         rstd = S.vdupv(
-                                            S.vdiv(one, S.vsqrt(var, m32), m32), m32
+                                            S.vdiv(
+                                                one,
+                                                S.vsqrt(var, m32),
+                                                m32,
+                                                precision="ftz_true",
+                                            ),
+                                            m32,
                                         )
                                         z0 = S.vcvt(
                                             S.vld(z_pp[pp_e, t, base_v], "UNPK_B16"),
@@ -339,11 +346,19 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one, S.vexp(S.vneg(z1, m32), m32), m32
                                         )
                                         if gate_act == "sigmoid":
-                                            g0 = S.vdiv(one, den0, m32)
-                                            g1 = S.vdiv(one, den1, m32)
+                                            g0 = S.vdiv(
+                                                one, den0, m32, precision="ftz_true"
+                                            )
+                                            g1 = S.vdiv(
+                                                one, den1, m32, precision="ftz_true"
+                                            )
                                         else:
-                                            g0 = S.vdiv(z0, den0, m32)
-                                            g1 = S.vdiv(z1, den1, m32)
+                                            g0 = S.vdiv(
+                                                z0, den0, m32, precision="ftz_true"
+                                            )
+                                            g1 = S.vdiv(
+                                                z1, den1, m32, precision="ftz_true"
+                                            )
                                         y0 = S.vmul(
                                             S.vmul(S.vmul(o0, rstd, m32), nw0, m32),
                                             g0,
@@ -371,9 +386,12 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                 Out[
                                     tok0_e : tok0_e + k_ver, hv0_e * d : hv0_e * d + GD
                                 ],
+                                l2_cache_ctrl=L2_STORE,
                             )
                             T.copy(
-                                rv_ub, RecV[b_e, 0:k_ver, hv0_e * d : hv0_e * d + GD]
+                                rv_ub,
+                                RecV[b_e, 0:k_ver, hv0_e * d : hv0_e * d + GD],
+                                l2_cache_ctrl=L2_STORE,
                             )
                         else:
                             with T.SimdVF():
@@ -392,6 +410,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                 Out[
                                     tok0_e : tok0_e + k_ver, hv0_e * d : hv0_e * d + GD
                                 ],
+                                l2_cache_ctrl=L2_STORE,
                             )
 
                 # ================= STEP 2B (AIV): Pre-GEMM Conv1d + Gating + WY (step) =================
@@ -399,7 +418,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                     pp_p = step & 1
                     gid_p = bx * 2 + step * NUM_AIV + sid
                     if gid_p < total_groups:
-                        b_p = gid_p // nk
+                        b_p = T.truncdiv(gid_p, nk)
                         hk_p = gid_p % nk
                         hv0_p = hk_p * G
                         tok0_p = b_p * k_ver
@@ -469,18 +488,21 @@ def _compile_gdn_verify_rmsnorm_kernel(
                             T.copy(ALog[hv0_p : hv0_p + G], alog_ub[0:G])
                             T.copy(DtBias[hv0_p : hv0_p + G], dtb_ub[0:G])
 
-                            # 3 contiguous ConvState shift stores (overlapped with VEC)
+                            # 3 contiguous ConvState shift stores (overlapped with VEC, L2 NORMAL_FV)
                             T.copy(
                                 q_win_ub[1 : 1 + win_len, 0:d],
                                 ConvState[slot_p, 0:win_len, q_off : q_off + d],
+                                l2_cache_ctrl=L2_STORE,
                             )
                             T.copy(
                                 k_win_ub[1 : 1 + win_len, 0:d],
                                 ConvState[slot_p, 0:win_len, k_off : k_off + d],
+                                l2_cache_ctrl=L2_STORE,
                             )
                             T.copy(
                                 v_win_ub[1 : 1 + win_len, 0:GD],
                                 ConvState[slot_p, 0:win_len, v_off0 : v_off0 + GD],
+                                l2_cache_ctrl=L2_STORE,
                             )
 
                             with T.SimdVF():
@@ -531,6 +553,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one_g, S.vexp(S.vneg(bv, m_g), m_g), m_g
                                         ),
                                         m_g,
+                                        precision="ftz_true",
                                     )
                                     S.vsts(gc_ub[t, 0], gc_acc[0], m_g, "NORM_B32")
                                     S.vsts(beta_ub[t, 0], beta_t, m_g, "NORM_B32")
@@ -601,6 +624,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one, S.vexp(S.vneg(acc[0], m32), m32), m32
                                         ),
                                         m32,
+                                        precision="ftz_true",
                                     )
                                     q1 = S.vdiv(
                                         acc[1],
@@ -608,6 +632,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one, S.vexp(S.vneg(acc[1], m32), m32), m32
                                         ),
                                         m32,
+                                        precision="ftz_true",
                                     )
                                     sq = S.vcadd(
                                         S.vadd(
@@ -622,6 +647,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one,
                                             S.vsqrt(S.vadds(sq, l2_eps_s, m32), m32),
                                             m32,
+                                            precision="ftz_true",
                                         ),
                                         m32,
                                     )
@@ -699,6 +725,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one, S.vexp(S.vneg(acc[0], m32), m32), m32
                                         ),
                                         m32,
+                                        precision="ftz_true",
                                     )
                                     k1 = S.vdiv(
                                         acc[1],
@@ -706,6 +733,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one, S.vexp(S.vneg(acc[1], m32), m32), m32
                                         ),
                                         m32,
+                                        precision="ftz_true",
                                     )
                                     sq = S.vcadd(
                                         S.vadd(
@@ -720,6 +748,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                             one,
                                             S.vsqrt(S.vadds(sq, l2_eps_s, m32), m32),
                                             m32,
+                                            precision="ftz_true",
                                         ),
                                         m32,
                                     )
@@ -811,6 +840,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                                 m32,
                                             ),
                                             m32,
+                                            precision="ftz_true",
                                         )
                                         v1 = S.vdiv(
                                             acc[1],
@@ -820,6 +850,7 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                                 m32,
                                             ),
                                             m32,
+                                            precision="ftz_true",
                                         )
                                         S.vsts(v_ub[t, base_v], v0, m32, "NORM_B32")
                                         S.vsts(
@@ -882,11 +913,16 @@ def _compile_gdn_verify_rmsnorm_kernel(
                                     "NORM_B32",
                                 )
 
-                            # Store RecK & RecG (overlapped with WY SimdVF)
-                            T.copy(rk_ub[0:k_ver, 0:d], RecK[b_p, 0:k_ver, hk_p, 0:d])
+                            # Store RecK & RecG with NORMAL_FV (avoids L2 CI storms on narrow RecG stores)
+                            T.copy(
+                                rk_ub[0:k_ver, 0:d],
+                                RecK[b_p, 0:k_ver, hk_p, 0:d],
+                                l2_cache_ctrl=L2_STORE,
+                            )
                             T.copy(
                                 gc_ub[0:k_ver, 0:G],
                                 RecG[b_p, 0:k_ver, hv0_p : hv0_p + G],
+                                l2_cache_ctrl=L2_STORE,
                             )
 
                             # Exact SSA-register WY inverse T = (I + L)^{-1} (0 mem_bar, 0 stack spill)

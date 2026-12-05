@@ -6,12 +6,12 @@
 | --- | --- | --- |
 | `triton` | 不支持 | 支持 |
 | `torch_native` | 待验证 | 支持 |
-| `tilelang` | 未实现 | 未实现 |
+| `tilelang` | 不支持 | 支持 |
 | `ascendc` | 未实现 | 未实现 |
 
 ## 函数原型
 
-默认选项为 `auto`，在 `Generation.ARCH35` 上与 `triton` 注册到同一入口函数。
+默认选项为 `auto`，在 `Generation.ARCH35` 上当 TileLang-Ascend 可用时优先选择 `tilelang`（可通过 `SGL_NPU_DISABLE_TILELANG=1` 或 `SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG=1` 关闭），否则透明回退到 `triton`。
 
 ```python
 from sgl_kernel_npu.operators.attention.gdn import fused_gdn_commit
@@ -49,11 +49,15 @@ $$S_{\text{last}} = \exp(G_{\text{last}}) \cdot S_0 + \sum_{t=0}^{\text{last}} \
 | `last_steps` | `torch.Tensor` | `[B]` | 整型 | 必填 | 每条请求的接受步索引，范围 `[0, K_VER - 1]`（`< 0` 跳过）。 |
 | `track_slots` | `torch.Tensor` 或 `None` | `[B]` | 整型 | `None` | 可选的 Radix 检查点槽位（`< 0` 跳过）。 |
 | `track_steps` | `torch.Tensor` 或 `None` | `[B]` | 整型 | `None` | 可选的 Radix 检查点步索引（`< 0` 跳过）。 |
-| `impl` | `str` | — | — | `"auto"` | 仅限关键字参数；可选 `"auto"`、`"triton"`（仅 `ARCH35`）、`"torch_native"`。 |
+| `impl` | `str` | — | — | `"auto"` | 仅限关键字参数；可选 `"auto"`、`"tilelang"`（仅 `ARCH35`）、`"triton"`（仅 `ARCH35`）、`"torch_native"`。 |
 
 | 返回值 | 类型 | Shape | Dtype | 描述与约束 |
 | --- | --- | --- | --- | --- |
 | `result` | `torch.Tensor` | `[L, num_slots, NV, 128, 128]` | `torch.bfloat16` | 原地更新后的 `ssm_states_all` 别名。 |
+
+## tilelang 后端
+
+- 仅注册于 `Generation.ARCH35`（Ascend 950），使用 56 AIV 跨全部 `L * B * NV` 头展平连续 2 级软件流水线（`MTE2 || SimdVF || MTE3`）、寄存器常驻 K、纯向量衰减掩码、双行展开 FP32 外积累加与流式 L2 访存控制（`NOTALLOC_KEEP` / `NOTALLOC_CI`）。
 
 ## triton 后端
 
