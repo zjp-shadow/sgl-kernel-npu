@@ -124,12 +124,26 @@ def _qsa_index_q_prep_kernel(
             kt = tl.load(k_src + off_t, mask=t_mask, other=0.0)
             tl.store(k_dst + off_t, kt, mask=t_mask)
 
-        # Gather cos/sin once per token and reuse across all query heads.
-        p = tl.where(ax == 0, pos0, tl.where(ax == 1, pos1, pos2))
-        c_raw = tl.load(CosSin_ptr + p * ROTARY_DIM + r_offs, mask=r_mask, other=1.0)
+        # Gather cos/sin via contiguous 1D loads per axis (avoids indirect-stride
+        # MLIR errors on Triton 3.2 / arch22 while remaining identical on arch35).
+        c_raw = tl.load(CosSin_ptr + pos0 * ROTARY_DIM + r_offs, mask=r_mask, other=1.0)
         s_raw = tl.load(
-            CosSin_ptr + p * ROTARY_DIM + HALF + r_offs, mask=r_mask, other=0.0
+            CosSin_ptr + pos0 * ROTARY_DIM + HALF + r_offs, mask=r_mask, other=0.0
         )
+        if NUM_AXES > 1:
+            c1 = tl.load(CosSin_ptr + pos1 * ROTARY_DIM + r_offs, mask=r_mask, other=1.0)
+            s1 = tl.load(
+                CosSin_ptr + pos1 * ROTARY_DIM + HALF + r_offs, mask=r_mask, other=0.0
+            )
+            c_raw = tl.where(ax == 1, c1, c_raw)
+            s_raw = tl.where(ax == 1, s1, s_raw)
+        if NUM_AXES > 2:
+            c2 = tl.load(CosSin_ptr + pos2 * ROTARY_DIM + r_offs, mask=r_mask, other=1.0)
+            s2 = tl.load(
+                CosSin_ptr + pos2 * ROTARY_DIM + HALF + r_offs, mask=r_mask, other=0.0
+            )
+            c_raw = tl.where(ax == 2, c2, c_raw)
+            s_raw = tl.where(ax == 2, s2, s_raw)
         c = c_raw.to(k0.dtype).to(tl.float32)
         s = s_raw.to(k0.dtype).to(tl.float32)
 

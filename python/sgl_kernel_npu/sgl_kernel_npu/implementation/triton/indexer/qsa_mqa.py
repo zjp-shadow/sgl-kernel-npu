@@ -28,6 +28,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
+
 __all__ = ["packed", "paged"]
 
 
@@ -164,7 +166,8 @@ def packed(q, k, starts, ends):
     # Short K[48,1,128] or K[257,1,128] keeps 16x128 tiles to avoid wasting
     # a wide key tile and splitting an already small query workload.
     # This changes tile geometry only; packed ranges and output stay identical.
-    bq_limit, bn = (8, 256) if width >= 1024 else (16, 128)
+    is_arch22 = get_hardware().generation == Generation.ARCH22
+    bq_limit, bn = (8, 256) if (width >= 1024 and not is_arch22) else (16, 128)
     bq = min(bq_limit, max(4, triton.next_power_of_2(rows)))
     programs = min(
         _compute_cores(q.device.index), triton.cdiv(rows, bq) * triton.cdiv(width, bn)
@@ -202,7 +205,7 @@ def paged(q, cache, table, lengths, width):
     # A 256-key tile joins 16 logical pages through masked cache loads. Pad
     # four heads to 16 only inside the matrix tile; the API still requires H4.
     # R=129 uses this same scoring strategy; the bounded grid loops over rows.
-    bn = 256
+    bn = 128 if get_hardware().generation == Generation.ARCH22 else 256
     programs = min(_compute_cores(q.device.index), rows * triton.cdiv(width, bn))
     _score[(programs,)](
         q,

@@ -7,6 +7,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
+
 _MAX_SINGLE_PASS_NORM = 4096
 
 
@@ -21,7 +23,7 @@ def _grid(tensor, tasks):
     return (min(tasks, _vector_cores(tensor.device.index)),)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["TOTAL"])
 def _silu_scaled_bf16(X, Y, TOTAL, INV_HC: tl.constexpr, BLOCK: tl.constexpr):
     for start in range(tl.program_id(0) * BLOCK, TOTAL, tl.num_programs(0) * BLOCK):
         offs = start + tl.arange(0, BLOCK)
@@ -58,7 +60,7 @@ def _mix(
         tl.store(Y + row * D + col, y, col < D)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _combine_gate_splitk(
     Normed,
     W,
@@ -91,7 +93,7 @@ def _combine_gate_splitk(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _combine_gate_full(
     Normed,
     W,
@@ -163,7 +165,7 @@ def _combine(
         tl.store(Y + offset, y, mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _combine_and_norm(
     B,
     R,
@@ -203,7 +205,7 @@ def _combine_and_norm(
         tl.store(YN + offset, (yf * rstd * nw).to(tl.bfloat16), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _combine_and_norm_tiled(
     B,
     R,
@@ -297,19 +299,26 @@ def mix_chunked(x, down, up, hc, hs):
 def _combine_gates_fp32(normed, weight, hc):
     rows, width = normed.shape
     hc_pad = _hc_pad(hc)
+    is_arch35 = get_hardware().generation == Generation.ARCH35
+    max_chunk = 4096 if is_arch35 else 2048
+    max_split_elems = 16384 if is_arch35 else 8192
     splits = 0
     if rows <= 3:
         splits = 16
     elif rows <= 7:
         splits = 8
     elif rows <= 16:
-        splits = 4
+        splits = 4 if is_arch35 else 8
 
     if splits > 0:
         min_chunk = triton.next_power_of_2(triton.cdiv(width, splits))
         chunk = max(1024, min_chunk) if width >= 4096 else max(64, min_chunk)
-        # Ensure split-k covers full width and fits UB comfortably.
-        if splits * chunk >= width and chunk <= 4096 and hc_pad * chunk <= 16384:
+        # Ensure split-k covers full width and fits UB comfortably (arch22 has 192 KB UB).
+        if (
+            splits * chunk >= width
+            and chunk <= max_chunk
+            and hc_pad * chunk <= max_split_elems
+        ):
             part = torch.empty(
                 (rows, splits, hc), dtype=torch.float32, device=normed.device
             )
@@ -380,12 +389,65 @@ def combine_chunked(block, residual, normed, weight, hc, hs):
     return out
 
 
+@triton.jit(do_not_specialize=["ROWS"])
+def _combine_and_norm_pow2_arch22(
+    B,
+    R,
+    G,
+    NW,
+    Y,
+    YN,
+    ROWS,
+    EPS: tl.constexpr,
+    HC: tl.constexpr,
+    D: tl.constexpr,
+):
+    cols = tl.arange(0, D)
+    inv_hc: tl.constexpr = 1.0 / HC
+    for task in range(tl.program_id(0), ROWS * HC, tl.num_programs(0)):
+        row = (task // HC).to(tl.int64)
+        head = task % HC
+        logit = tl.load(G + row * HC + head).to(tl.float32)
+        gate = 2.0 * tl.sigmoid(logit * inv_hc)
+        block = tl.load(B + row * D + cols).to(tl.float32)
+        offset = row * (HC * D) + head * D + cols
+        residual = tl.load(R + offset).to(tl.float32)
+        y_bf16 = tl.fma(block, gate, residual).to(tl.bfloat16)
+        tl.store(Y + offset, y_bf16)
+        yf = y_bf16.to(tl.float32)
+        var = tl.sum(yf * yf, axis=0) / D
+        rstd = tl.rsqrt(var + EPS)
+        nw = tl.load(NW + head * D + cols).to(tl.float32) + 1.0
+        tl.store(YN + offset, (yf * rstd * nw).to(tl.bfloat16))
+
+
 def _combine_norm_project(
     block, residual, normed, weight, norm_weight, norm_eps, hc, out, out_normed
 ):
     hs = block.shape[1]
-    gates, splits = _combine_gates_fp32(normed, weight, hc)
     rows = residual.shape[0]
+    if (
+        get_hardware().generation == Generation.ARCH22
+        and hs <= _MAX_SINGLE_PASS_NORM
+        and (hs & (hs - 1)) == 0
+        and hs >= 16
+        and normed.dtype == weight.dtype
+    ):
+        gates = F.linear(normed, weight)
+        _combine_and_norm_pow2_arch22[_grid(residual, rows * hc)](
+            block,
+            residual,
+            gates,
+            norm_weight,
+            out,
+            out_normed,
+            rows,
+            float(norm_eps),
+            hc,
+            hs,
+        )
+        return
+    gates, splits = _combine_gates_fp32(normed, weight, hc)
     if hs <= _MAX_SINGLE_PASS_NORM:
         _combine_and_norm[_grid(residual, rows * hc)](
             block,

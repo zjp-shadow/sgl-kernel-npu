@@ -117,8 +117,7 @@ def _build_gdn_commit_arch22_jit(
                                             T.copy(rec_v_all[layer, b, t, hv, 0], v_1d_bf16)
                                             T.npuir_cast(v_1d_bf16, v_1d_f32)
                                             T.npuir_mul(v_1d_f32, dec_t, v_1d_f32)
-                                            for r in T.serial(_TILE_V):
-                                                v_tile[r, 0] = v_1d_f32[0, row0 + r]
+                                            T.copy(v_1d_f32[0, row0 : row0 + _TILE_V], v_tile)
                                             T.npuir_brc(v_tile, tmp_2d)
                                             T.npuir_mul(tmp_2d, k_brc, tmp_2d)
                                             T.npuir_add(s_out_f32, tmp_2d, s_out_f32)
@@ -149,8 +148,7 @@ def _build_gdn_commit_arch22_jit(
                                             T.copy(rec_v_all[layer, b, t, hv, 0], v_1d_bf16)
                                             T.npuir_cast(v_1d_bf16, v_1d_f32)
                                             T.npuir_mul(v_1d_f32, dec_t, v_1d_f32)
-                                            for r in T.serial(_TILE_V):
-                                                v_tile[r, 0] = v_1d_f32[0, row0 + r]
+                                            T.copy(v_1d_f32[0, row0 : row0 + _TILE_V], v_tile)
                                             T.npuir_brc(v_tile, tmp_2d)
                                             T.npuir_mul(tmp_2d, k_brc, tmp_2d)
                                             T.npuir_add(s_out_f32, tmp_2d, s_out_f32)

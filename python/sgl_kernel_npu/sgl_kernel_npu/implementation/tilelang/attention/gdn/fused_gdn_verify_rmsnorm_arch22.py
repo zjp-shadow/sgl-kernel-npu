@@ -221,8 +221,7 @@ def _build_gdn_verify_arch22_jit(
                                 T.npuir_mul(acc_f32, tmp_f32, acc_f32)
                                 T.npuir_cast(acc_f32, out_bf16)
                                 T.npuir_cast(out_bf16, acc_f32)
-                                for j in T.serial(_D):
-                                    q_all[t, j] = acc_f32[0, j]
+                                T.copy(acc_f32, q_all[t, 0])
 
                             # --- 2. K Conv1d(k=4) across k_ver steps + L2Norm + store rec_k ---
                             k_col = (nk + hk) * _D
@@ -288,8 +287,7 @@ def _build_gdn_verify_arch22_jit(
                                 T.npuir_cast(acc_f32, out_bf16)
                                 T.copy(out_bf16, rec_k[b, t, hk, 0])
                                 T.npuir_cast(out_bf16, acc_f32)
-                                for j in T.serial(_D):
-                                    k_all[t, j] = acc_f32[0, j]
+                                T.copy(acc_f32, k_all[t, 0])
 
                             # --- 3. Loop over g_ratio V heads ---
                             for g_idx in T.serial(g_ratio):
@@ -358,8 +356,7 @@ def _build_gdn_verify_arch22_jit(
                                     T.npuir_mul(acc_f32, sig_f32, acc_f32)
                                     T.npuir_cast(acc_f32, out_bf16)
                                     T.npuir_cast(out_bf16, acc_f32)
-                                    for j in T.serial(_D):
-                                        v_all[t, j] = acc_f32[0, j]
+                                    T.copy(acc_f32, v_all[t, 0])
 
                                     # Gating for step t
                                     b_val = T.cast(ba[tok_base + t, hv], "float32")
@@ -402,42 +399,35 @@ def _build_gdn_verify_arch22_jit(
                                         beta_t = beta_arr[t, 0]
                                         T.npuir_mul(s_f32, dec_t, s_f32)
 
-                                        for j in T.serial(_D):
-                                            acc_f32[0, j] = k_all[t, j]
+                                        T.copy(k_all[t, 0], acc_f32)
                                         T.npuir_brc(acc_f32, vec_brc)
 
                                         T.npuir_mul(s_f32, vec_brc, tmp_2d)
                                         T.reduce_sum(tmp_2d, vhat_tile, dim=1)
 
-                                        for r in T.serial(_TILE_V):
-                                            v_tile[r, 0] = v_all[t, row0 + r]
+                                        T.copy(v_all[t, row0 : row0 + _TILE_V], v_tile)
                                         T.npuir_sub(v_tile, vhat_tile, v_tile)
                                         T.npuir_mul(v_tile, beta_t, v_tile)
-                                        for r in T.serial(_TILE_V):
-                                            rv_all[t, row0 + r] = v_tile[r, 0]
+                                        T.copy(v_tile, rv_all[t, row0 : row0 + _TILE_V])
 
                                         T.npuir_brc(v_tile, tmp_2d)
                                         T.npuir_mul(tmp_2d, vec_brc, tmp_2d)
                                         T.npuir_add(s_f32, tmp_2d, s_f32)
 
-                                        for j in T.serial(_D):
-                                            acc_f32[0, j] = q_all[t, j]
+                                        T.copy(q_all[t, 0], acc_f32)
                                         T.npuir_brc(acc_f32, vec_brc)
                                         T.npuir_mul(s_f32, vec_brc, tmp_2d)
                                         T.reduce_sum(tmp_2d, o_tile, dim=1)
                                         T.npuir_mul(o_tile, scale_val, o_tile)
-                                        for r in T.serial(_TILE_V):
-                                            o_all[t, row0 + r] = o_tile[r, 0]
+                                        T.copy(o_tile, o_all[t, row0 : row0 + _TILE_V])
 
                                 # --- 5. Store rec_v + optional Gated RMSNorm -> out ---
                                 for t in T.serial(k_ver):
-                                    for j in T.serial(_D):
-                                        acc_f32[0, j] = rv_all[t, j]
+                                    T.copy(rv_all[t, 0], acc_f32)
                                     T.npuir_cast(acc_f32, out_bf16)
                                     T.copy(out_bf16, rec_v[b, t, hv, 0])
 
-                                    for j in T.serial(_D):
-                                        acc_f32[0, j] = o_all[t, j]
+                                    T.copy(o_all[t, 0], acc_f32)
 
                                     if apply_norm:
                                         T.npuir_mul(acc_f32, acc_f32, tmp_f32)

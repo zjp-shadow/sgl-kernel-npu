@@ -199,8 +199,7 @@ def _build_gdn_prefill_arch22_jit(
                                     T.npuir_mul(s_f32, vec_brc, tmp_2d)
                                     T.reduce_sum(tmp_2d, vhat_tile, dim=1)
 
-                                    for r in T.serial(_TILE_V):
-                                        v_tile[r, 0] = v_f32[0, row0 + r]
+                                    T.copy(v_f32[0, row0 : row0 + _TILE_V], v_tile)
                                     T.npuir_sub(v_tile, vhat_tile, v_tile)
                                     T.npuir_mul(v_tile, beta_val, v_tile)
                                     T.npuir_brc(v_tile, tmp_2d)
@@ -211,8 +210,7 @@ def _build_gdn_prefill_arch22_jit(
                                     T.npuir_mul(s_f32, vec_brc, tmp_2d)
                                     T.reduce_sum(tmp_2d, o_tile, dim=1)
 
-                                    for r in T.serial(_TILE_V):
-                                        o_tile_row_f32[0, r] = o_tile[r, 0]
+                                    T.copy(o_tile, o_tile_row_f32)
                                     if apply_norm:
                                         T.copy(o_tile_row_f32, o_f32_gm[t, hv, row0])
                                     else:
