@@ -312,6 +312,132 @@ def _auto_arch35_impl(
 
 @register_impl(
     "attention.gdn.fused_gdn_decode_rmsnorm",
+    "auto",
+    supported_generations={Generation.ARCH22},
+)
+def _auto_arch22_impl(
+    projected_states_qkvz,
+    projected_states_ba,
+    conv_weights_t,
+    conv_state,
+    ssm_state,
+    cache_indices,
+    A_log,
+    dt_bias,
+    norm_weight,
+    num_k_heads,
+    num_v_heads,
+    scale=None,
+    norm_eps=1e-6,
+    activation="silu",
+    conv_bias=None,
+):
+    if (
+        os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG", "0") != "1"
+        and tilelang_npuir_available()
+        and can_run_fused_gdn_decode_rmsnorm(
+            projected_states_qkvz,
+            projected_states_ba,
+            conv_weights_t,
+            conv_state,
+            ssm_state,
+            cache_indices,
+            A_log,
+            dt_bias,
+            norm_weight,
+            num_k_heads,
+            num_v_heads,
+            activation=activation,
+            conv_bias=conv_bias,
+        )
+    ):
+        from ...implementation.tilelang.attention.gdn.fused_gdn_decode_rmsnorm_arch22 import (
+            fused_gdn_decode_rmsnorm_arch22,
+        )
+
+        return fused_gdn_decode_rmsnorm_arch22(
+            projected_states_qkvz,
+            projected_states_ba,
+            conv_weights_t,
+            conv_state,
+            ssm_state,
+            cache_indices,
+            A_log,
+            dt_bias,
+            norm_weight,
+            num_k_heads,
+            num_v_heads,
+            scale=scale,
+            norm_eps=norm_eps,
+            activation=activation,
+            conv_bias=conv_bias,
+        )
+    return _torch_native_impl(
+        projected_states_qkvz,
+        projected_states_ba,
+        conv_weights_t,
+        conv_state,
+        ssm_state,
+        cache_indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        num_k_heads,
+        num_v_heads,
+        scale=scale,
+        norm_eps=norm_eps,
+        activation=activation,
+        conv_bias=conv_bias,
+    )
+
+
+@register_impl(
+    "attention.gdn.fused_gdn_decode_rmsnorm",
+    "tilelang",
+    supported_generations={Generation.ARCH22},
+)
+def _tilelang_arch22_impl(
+    projected_states_qkvz,
+    projected_states_ba,
+    conv_weights_t,
+    conv_state,
+    ssm_state,
+    cache_indices,
+    A_log,
+    dt_bias,
+    norm_weight,
+    num_k_heads,
+    num_v_heads,
+    scale=None,
+    norm_eps=1e-6,
+    activation="silu",
+    conv_bias=None,
+):
+    from ...implementation.tilelang.attention.gdn.fused_gdn_decode_rmsnorm_arch22 import (
+        fused_gdn_decode_rmsnorm_arch22,
+    )
+
+    return fused_gdn_decode_rmsnorm_arch22(
+        projected_states_qkvz,
+        projected_states_ba,
+        conv_weights_t,
+        conv_state,
+        ssm_state,
+        cache_indices,
+        A_log,
+        dt_bias,
+        norm_weight,
+        num_k_heads,
+        num_v_heads,
+        scale=scale,
+        norm_eps=norm_eps,
+        activation=activation,
+        conv_bias=conv_bias,
+    )
+
+
+@register_impl(
+    "attention.gdn.fused_gdn_decode_rmsnorm",
     "tilelang",
     supported_generations={Generation.ARCH35},
 )
@@ -351,11 +477,6 @@ def _tilelang_impl(
     )
 
 
-@register_impl(
-    "attention.gdn.fused_gdn_decode_rmsnorm",
-    "auto",
-    supported_generations={Generation.ARCH22},
-)
 @register_impl(
     "attention.gdn.fused_gdn_decode_rmsnorm",
     "triton",

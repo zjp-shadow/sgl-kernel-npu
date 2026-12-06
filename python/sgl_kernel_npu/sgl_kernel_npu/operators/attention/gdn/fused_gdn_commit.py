@@ -197,6 +197,90 @@ def _auto_arch35_impl(
 
 
 @register_impl(
+    "attention.gdn.fused_gdn_commit", "auto", supported_generations={Generation.ARCH22}
+)
+def _auto_arch22_impl(
+    ssm_states_all,
+    rec_k_all,
+    rec_v_all,
+    rec_g_all,
+    dst_slots,
+    last_steps,
+    track_slots=None,
+    track_steps=None,
+):
+    if (
+        os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_COMMIT_TILELANG", "0") != "1"
+        and tilelang_npuir_available()
+        and can_run_fused_gdn_commit(
+            ssm_states_all,
+            rec_k_all,
+            rec_v_all,
+            rec_g_all,
+            dst_slots,
+            last_steps,
+            track_slots=track_slots,
+            track_steps=track_steps,
+        )
+    ):
+        from ...implementation.tilelang.attention.gdn.fused_gdn_commit_arch22 import (
+            fused_gdn_commit_arch22,
+        )
+
+        return fused_gdn_commit_arch22(
+            ssm_states_all,
+            rec_k_all,
+            rec_v_all,
+            rec_g_all,
+            dst_slots,
+            last_steps,
+            track_slots=track_slots,
+            track_steps=track_steps,
+        )
+    return _torch_native_impl(
+        ssm_states_all,
+        rec_k_all,
+        rec_v_all,
+        rec_g_all,
+        dst_slots,
+        last_steps,
+        track_slots=track_slots,
+        track_steps=track_steps,
+    )
+
+
+@register_impl(
+    "attention.gdn.fused_gdn_commit",
+    "tilelang",
+    supported_generations={Generation.ARCH22},
+)
+def _tilelang_arch22_impl(
+    ssm_states_all,
+    rec_k_all,
+    rec_v_all,
+    rec_g_all,
+    dst_slots,
+    last_steps,
+    track_slots=None,
+    track_steps=None,
+):
+    from ...implementation.tilelang.attention.gdn.fused_gdn_commit_arch22 import (
+        fused_gdn_commit_arch22,
+    )
+
+    return fused_gdn_commit_arch22(
+        ssm_states_all,
+        rec_k_all,
+        rec_v_all,
+        rec_g_all,
+        dst_slots,
+        last_steps,
+        track_slots=track_slots,
+        track_steps=track_steps,
+    )
+
+
+@register_impl(
     "attention.gdn.fused_gdn_commit",
     "tilelang",
     supported_generations={Generation.ARCH35},

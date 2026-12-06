@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
 
 _MAX_GRID_PROGRAMS = 65535
 _MAX_TRITON_DIM = 512
@@ -14,6 +15,7 @@ def _sparse_partials(
     K,
     V,
     Slots,
+    ActiveTiles,
     Partial,
     Maxima,
     Sums,
@@ -56,8 +58,10 @@ def _sparse_partials(
     maximum = tl.full((), -float("inf"), tl.float32)
     total = tl.full((), 0, tl.float32)
     numerator = tl.full((DIM_PAD,), 0, tl.float32)
-    for tile in range(TILES):
-        base = split * TILES + tile
+    row_active = tl.load(ActiveTiles + row)
+    tile_start = split * TILES
+    tile_end = tl.minimum(tile_start + TILES, row_active)
+    for base in range(tile_start, tile_end):
         if WIDE_OFFSETS:
             base = base.to(tl.int64)
         cols = base * BLOCK + tl.arange(0, BLOCK)
@@ -275,7 +279,7 @@ def _grouped_partials(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _scan_active_tiles(
     Slots,
     ActiveTiles,
@@ -569,6 +573,8 @@ def _wide_offsets(q, k, v, slots, block, splits):
 
 
 def _use_cube_gqa(q, k) -> bool:
+    if get_hardware().generation != Generation.ARCH35:
+        return False
     group = q.shape[1] // k.shape[1]
     return (
         q.dtype == torch.bfloat16
@@ -660,6 +666,8 @@ def _run_cube_gqa(q, k, v, slots, scale: float) -> torch.Tensor:
 
 
 def _use_grouped(q, k, wide_offsets):
+    if get_hardware().generation != Generation.ARCH35:
+        return False
     return (
         not wide_offsets
         and q.dtype == torch.bfloat16
@@ -707,6 +715,16 @@ def sparse_attention(q, k, v, slots, softmax_scale=None):
             (chunk_items, splits), device=q.device, dtype=torch.float32
         )
         sums = torch.empty_like(maxima)
+    active_tiles = None
+    if not grouped:
+        if wide_offsets:
+            active_tiles = torch.full((rows,), triton.cdiv(width, block), dtype=torch.int32, device=q.device)
+        else:
+            active_tiles = torch.empty((rows,), dtype=torch.int32, device=q.device)
+            contig_tiles = torch.empty((rows,), dtype=torch.int32, device=q.device)
+            _scan_active_tiles[(min(rows, _MAX_GRID_PROGRAMS),)](
+                slots, active_tiles, contig_tiles, *slots.stride(), width, block, rows
+            )
     for start in range(0, items, chunk_items):
         count = min(chunk_items, items - start)
         if grouped:
@@ -739,6 +757,7 @@ def sparse_attention(q, k, v, slots, softmax_scale=None):
                 k,
                 v,
                 slots,
+                active_tiles,
                 partial,
                 maxima,
                 sums,

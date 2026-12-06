@@ -34,17 +34,22 @@ def _get_torch_mod():
 @register_impl(
     "indexer.qsa_index_q_norm_rope_store",
     "auto",
-    supported_generations={Generation.ARCH22, Generation.ARCH35},
+    supported_generations={Generation.ARCH35},
 )
 @register_impl(
     "indexer.qsa_index_q_norm_rope_store",
     "triton",
-    supported_generations={Generation.ARCH22, Generation.ARCH35},
+    supported_generations={Generation.ARCH35},
 )
 def _q_prep_triton(*args, **kwargs):
     return _get_triton_mod().qsa_index_q_norm_rope_store(*args, **kwargs)
 
 
+@register_impl(
+    "indexer.qsa_index_q_norm_rope_store",
+    "auto",
+    supported_generations={Generation.ARCH22},
+)
 @register_impl(
     "indexer.qsa_index_q_norm_rope_store",
     "torch_native",
@@ -95,17 +100,22 @@ def qsa_index_q_norm_rope_store(
 @register_impl(
     "indexer.qsa_index_k_compress_store",
     "auto",
-    supported_generations={Generation.ARCH22, Generation.ARCH35},
+    supported_generations={Generation.ARCH35},
 )
 @register_impl(
     "indexer.qsa_index_k_compress_store",
     "triton",
-    supported_generations={Generation.ARCH22, Generation.ARCH35},
+    supported_generations={Generation.ARCH35},
 )
 def _k_compress_triton(*args, **kwargs):
     return _get_triton_mod().qsa_index_k_compress_store(*args, **kwargs)
 
 
+@register_impl(
+    "indexer.qsa_index_k_compress_store",
+    "auto",
+    supported_generations={Generation.ARCH22},
+)
 @register_impl(
     "indexer.qsa_index_k_compress_store",
     "torch_native",

@@ -113,7 +113,7 @@ def _packed_conv(
     iw = tl.arange(0, WLOAD)
     num_c_tiles: tl.constexpr = (C + BLOCK - 1) // BLOCK
     # Reuse is safe only if this program visits the same channels in each batch.
-    REUSE: tl.constexpr = K == 4 and TASKS > GRID and GRID % num_c_tiles == 0
+    REUSE: tl.constexpr = (K == 4 and TASKS > GRID) and (GRID % num_c_tiles == 0)
     if REUSE:
         c0 = (tl.program_id(0) % num_c_tiles) * BLOCK
         w = tl.load(
