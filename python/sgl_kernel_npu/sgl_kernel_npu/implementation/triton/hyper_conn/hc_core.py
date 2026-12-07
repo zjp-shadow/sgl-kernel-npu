@@ -6,7 +6,6 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-
 from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
 
 _MAX_SINGLE_PASS_NORM = 4096
@@ -33,12 +32,12 @@ def _silu_scaled_bf16(X, Y, TOTAL, INV_HC: tl.constexpr, BLOCK: tl.constexpr):
         tl.store(Y + offs, y.to(tl.bfloat16), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _mix(
     X,
     G,
     Y,
-    ROWS: tl.constexpr,
+    ROWS,
     BLOCK: tl.constexpr,
     HC: tl.constexpr,
     HC_PAD: tl.constexpr,
@@ -47,11 +46,10 @@ def _mix(
     head = tl.arange(0, HC_PAD)
     h_mask = head < HC
     inv_hc: tl.constexpr = 1.0 / HC
-    for task in range(
-        tl.program_id(0), ROWS * tl.cdiv(D, BLOCK), tl.num_programs(0)
-    ):
-        row = (task // tl.cdiv(D, BLOCK)).to(tl.int64)
-        col = (task % tl.cdiv(D, BLOCK)) * BLOCK + tl.arange(0, BLOCK)
+    num_blocks: tl.constexpr = tl.cdiv(D, BLOCK)
+    for task in range(tl.program_id(0), ROWS * num_blocks, tl.num_programs(0)):
+        row = (task // num_blocks).to(tl.int64)
+        col = (task % num_blocks) * BLOCK + tl.arange(0, BLOCK)
         mask = h_mask[:, None] & (col[None, :] < D)
         offset = row * (HC * D) + head[:, None] * D + col[None, :]
         x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
@@ -123,13 +121,13 @@ def _combine_gate_full(
         tl.store(Out + row * HC + heads, tl.sum(acc, axis=1), mask=h_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _combine(
     B,
     R,
     G,
     Y,
-    ROWS: tl.constexpr,
+    ROWS,
     BLOCK: tl.constexpr,
     SPLITS: tl.constexpr,
     HC: tl.constexpr,
@@ -140,11 +138,10 @@ def _combine(
     h_mask = head < HC
     sp_offs = tl.arange(0, SPLITS)
     inv_hc: tl.constexpr = 1.0 / HC
-    for task in range(
-        tl.program_id(0), ROWS * tl.cdiv(D, BLOCK), tl.num_programs(0)
-    ):
-        row = (task // tl.cdiv(D, BLOCK)).to(tl.int64)
-        col = (task % tl.cdiv(D, BLOCK)) * BLOCK + tl.arange(0, BLOCK)
+    num_blocks: tl.constexpr = tl.cdiv(D, BLOCK)
+    for task in range(tl.program_id(0), ROWS * num_blocks, tl.num_programs(0)):
+        row = (task // num_blocks).to(tl.int64)
+        col = (task % num_blocks) * BLOCK + tl.arange(0, BLOCK)
         if SPLITS == 1:
             logits = tl.load(G + row * HC + head, mask=h_mask, other=0.0).to(tl.float32)
         else:
@@ -389,65 +386,12 @@ def combine_chunked(block, residual, normed, weight, hc, hs):
     return out
 
 
-@triton.jit(do_not_specialize=["ROWS"])
-def _combine_and_norm_pow2_arch22(
-    B,
-    R,
-    G,
-    NW,
-    Y,
-    YN,
-    ROWS,
-    EPS: tl.constexpr,
-    HC: tl.constexpr,
-    D: tl.constexpr,
-):
-    cols = tl.arange(0, D)
-    inv_hc: tl.constexpr = 1.0 / HC
-    for task in range(tl.program_id(0), ROWS * HC, tl.num_programs(0)):
-        row = (task // HC).to(tl.int64)
-        head = task % HC
-        logit = tl.load(G + row * HC + head).to(tl.float32)
-        gate = 2.0 * tl.sigmoid(logit * inv_hc)
-        block = tl.load(B + row * D + cols).to(tl.float32)
-        offset = row * (HC * D) + head * D + cols
-        residual = tl.load(R + offset).to(tl.float32)
-        y_bf16 = tl.fma(block, gate, residual).to(tl.bfloat16)
-        tl.store(Y + offset, y_bf16)
-        yf = y_bf16.to(tl.float32)
-        var = tl.sum(yf * yf, axis=0) / D
-        rstd = tl.rsqrt(var + EPS)
-        nw = tl.load(NW + head * D + cols).to(tl.float32) + 1.0
-        tl.store(YN + offset, (yf * rstd * nw).to(tl.bfloat16))
-
-
 def _combine_norm_project(
     block, residual, normed, weight, norm_weight, norm_eps, hc, out, out_normed
 ):
     hs = block.shape[1]
-    rows = residual.shape[0]
-    if (
-        get_hardware().generation == Generation.ARCH22
-        and hs <= _MAX_SINGLE_PASS_NORM
-        and (hs & (hs - 1)) == 0
-        and hs >= 16
-        and normed.dtype == weight.dtype
-    ):
-        gates = F.linear(normed, weight)
-        _combine_and_norm_pow2_arch22[_grid(residual, rows * hc)](
-            block,
-            residual,
-            gates,
-            norm_weight,
-            out,
-            out_normed,
-            rows,
-            float(norm_eps),
-            hc,
-            hs,
-        )
-        return
     gates, splits = _combine_gates_fp32(normed, weight, hc)
+    rows = residual.shape[0]
     if hs <= _MAX_SINGLE_PASS_NORM:
         _combine_and_norm[_grid(residual, rows * hc)](
             block,
