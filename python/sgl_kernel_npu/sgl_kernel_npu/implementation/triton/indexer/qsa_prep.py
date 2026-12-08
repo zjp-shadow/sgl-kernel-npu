@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
+
 __all__ = [
     "qsa_index_q_norm_rope_store",
     "qsa_index_k_compress_store",
@@ -367,6 +369,54 @@ def _qsa_logical_to_physical_kernel(
         tl.store(Out_ptr + row64 * COLS + s_offs, out_val, mask=s_mask)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "NUM_TOKENS",
+        "POS_STRIDE",
+        "K_STRIDE_R",
+        "K_BUF_STRIDE_R",
+        "PROGRAMS",
+    ]
+)
+def _qsa_index_k_store_kernel(
+    K_ptr,
+    Pos_ptr,
+    CacheLoc_ptr,
+    KeyBuf_ptr,
+    RopeBuf_ptr,
+    NUM_TOKENS,
+    POS_STRIDE,
+    K_STRIDE_R,
+    K_BUF_STRIDE_R,
+    PROGRAMS,
+    NUM_AXES: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEAD_DIM_PAD: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    d_offs = tl.arange(0, HEAD_DIM_PAD)
+    d_mask = d_offs < HEAD_DIM
+    rope_ty = RopeBuf_ptr.dtype.element_ty
+    key_ty = KeyBuf_ptr.dtype.element_ty
+    for tok in range(pid, NUM_TOKENS, PROGRAMS):
+        tok64 = tok.to(tl.int64)
+        loc = tl.load(CacheLoc_ptr + tok64).to(tl.int64)
+        pos0 = tl.load(Pos_ptr + tok64).to(tl.int64)
+        if NUM_AXES > 1:
+            pos1 = tl.load(Pos_ptr + POS_STRIDE + tok64).to(tl.int64)
+        else:
+            pos1 = pos0
+        if NUM_AXES > 2:
+            pos2 = tl.load(Pos_ptr + 2 * POS_STRIDE + tok64).to(tl.int64)
+        else:
+            pos2 = pos0
+        tl.store(RopeBuf_ptr + loc * 3 + 0, pos0.to(rope_ty))
+        tl.store(RopeBuf_ptr + loc * 3 + 1, pos1.to(rope_ty))
+        tl.store(RopeBuf_ptr + loc * 3 + 2, pos2.to(rope_ty))
+        k_val = tl.load(K_ptr + tok64 * K_STRIDE_R + d_offs, mask=d_mask, other=0.0)
+        tl.store(KeyBuf_ptr + loc * K_BUF_STRIDE_R + d_offs, k_val.to(key_ty), mask=d_mask)
+
+
 def qsa_index_q_norm_rope_store(
     qk: torch.Tensor,
     positions: torch.Tensor,
@@ -391,10 +441,51 @@ def qsa_index_q_norm_rope_store(
         raise ValueError(f"weight must be 1D [head_dim], got shape {tuple(weight.shape)}")
     num_tokens = qk.shape[0]
     head_dim = weight.shape[0]
-    if num_q_heads < 1 or qk.shape[1] < (num_q_heads + 1) * head_dim:
+    if num_q_heads < 0 or qk.shape[1] < (num_q_heads + 1) * head_dim:
         raise ValueError(
             f"qk width {qk.shape[1]} too small for num_q_heads={num_q_heads}, head_dim={head_dim}"
         )
+    if num_q_heads == 0:
+        if out_dtype is None:
+            out_dtype = qk.dtype
+        out_empty = torch.empty((num_tokens, 0, head_dim), dtype=out_dtype, device=qk.device)
+        if num_tokens == 0:
+            return out_empty
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0)
+        num_axes = positions.shape[0]
+        if num_axes not in (1, 3):
+            raise ValueError(
+                f"positions must have 1 or 3 axes, got shape {tuple(positions.shape)}"
+            )
+        if not qk.is_contiguous():
+            qk = qk.contiguous()
+        if not positions.is_contiguous():
+            positions = positions.contiguous()
+        if not cache_loc.is_contiguous():
+            cache_loc = cache_loc.contiguous()
+        if not key_state_buffer.is_contiguous():
+            key_state_buffer = key_state_buffer.contiguous()
+        if not rope_position_buffer.is_contiguous():
+            rope_position_buffer = rope_position_buffer.contiguous()
+        cores = _vector_cores(qk.device.index or 0)
+        programs = min(num_tokens, cores)
+        _qsa_index_k_store_kernel[(programs,)](
+            qk,
+            positions,
+            cache_loc,
+            key_state_buffer,
+            rope_position_buffer,
+            num_tokens,
+            positions.stride(0),
+            qk.stride(0),
+            key_state_buffer.stride(0),
+            programs,
+            NUM_AXES=num_axes,
+            HEAD_DIM=head_dim,
+            HEAD_DIM_PAD=triton.next_power_of_2(head_dim),
+        )
+        return out_empty
     if q_heads_padded is None:
         q_heads_padded = num_q_heads
     if q_heads_padded < num_q_heads:
@@ -585,12 +676,240 @@ def qsa_index_k_compress_store(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "ROWS",
+        "COLS",
+        "TABLE_COLS",
+        "DENSE_LIMIT",
+        "PROGRAMS",
+    ]
+)
+def _qsa_l2p_dense_prefix_pass(
+    SeqIds_ptr,
+    SeqLens_ptr,
+    QueryPos_ptr,
+    ReqPool_ptr,
+    Table_ptr,
+    Out_ptr,
+    ROWS,
+    COLS,
+    TABLE_COLS,
+    DENSE_LIMIT,
+    PROGRAMS,
+    USE_REQ_POOL: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    """Contiguous DMA fast path (no indirect gather in IR) for dense short rows."""
+    pid = tl.program_id(0)
+    tiles_per_row = tl.cdiv(COLS, BLOCK_S)
+    total_tiles = ROWS * tiles_per_row
+    s_base = tl.arange(0, BLOCK_S)
+    neg1 = tl.full((BLOCK_S,), -1, tl.int32)
+    for tile in range(pid, total_tiles, PROGRAMS):
+        row = tile // tiles_per_row
+        s_tile = tile - row * tiles_per_row
+        row64 = row.to(tl.int64)
+        s0 = s_tile * BLOCK_S
+        seq_id = tl.load(SeqIds_ptr + row64).to(tl.int64)
+        row_len = tl.load(SeqLens_ptr + seq_id).to(tl.int32)
+        if (row_len <= DENSE_LIMIT) & (row_len <= TABLE_COLS):
+            s_offs = s0 + s_base
+            s_mask = s_offs < COLS
+            qpos = tl.load(QueryPos_ptr + row64).to(tl.int32)
+            vis = tl.minimum(qpos + 1, row_len)
+            if s0 >= vis:
+                tl.store(Out_ptr + row64 * COLS + s_offs, neg1, mask=s_mask)
+            else:
+                if USE_REQ_POOL:
+                    table_row = tl.load(ReqPool_ptr + seq_id).to(tl.int64)
+                else:
+                    table_row = seq_id
+                vals = tl.load(
+                    Table_ptr + table_row * TABLE_COLS.to(tl.int64) + s_offs,
+                    mask=s_mask & (s_offs < TABLE_COLS),
+                    other=-1,
+                ).to(tl.int32)
+                tl.store(
+                    Out_ptr + row64 * COLS + s_offs,
+                    tl.where(s_offs < vis, vals, -1),
+                    mask=s_mask,
+                )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "ROWS",
+        "COLS",
+        "LOGICAL_STRIDE_R",
+        "TABLE_COLS",
+        "DENSE_LIMIT",
+        "PROGRAMS",
+    ]
+)
+def _qsa_l2p_sparse_only_pass(
+    Logical_ptr,
+    SeqIds_ptr,
+    SeqLens_ptr,
+    ReqPool_ptr,
+    Table_ptr,
+    Out_ptr,
+    ROWS,
+    COLS,
+    LOGICAL_STRIDE_R,
+    TABLE_COLS,
+    DENSE_LIMIT,
+    PROGRAMS,
+    USE_REQ_POOL: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    """Indirect-gather pass only for rows not handled by _qsa_l2p_dense_prefix_pass."""
+    pid = tl.program_id(0)
+    tiles_per_row = tl.cdiv(COLS, BLOCK_S)
+    total_tiles = ROWS * tiles_per_row
+    s_base = tl.arange(0, BLOCK_S)
+    for tile in range(pid, total_tiles, PROGRAMS):
+        row = tile // tiles_per_row
+        s_tile = tile - row * tiles_per_row
+        row64 = row.to(tl.int64)
+        s0 = s_tile * BLOCK_S
+        seq_id = tl.load(SeqIds_ptr + row64).to(tl.int64)
+        row_len = tl.load(SeqLens_ptr + seq_id).to(tl.int32)
+        if (row_len > DENSE_LIMIT) | (row_len > TABLE_COLS):
+            if USE_REQ_POOL:
+                table_row = tl.load(ReqPool_ptr + seq_id).to(tl.int64)
+            else:
+                table_row = seq_id
+            s_offs = s0 + s_base
+            s_mask = s_offs < COLS
+            idx = tl.load(
+                Logical_ptr + row64 * LOGICAL_STRIDE_R + s_offs,
+                mask=s_mask,
+                other=-1,
+            ).to(tl.int32)
+            valid = s_mask & (idx >= 0) & (idx < row_len)
+            safe = tl.minimum(tl.maximum(idx, 0), TABLE_COLS - 1).to(tl.int64)
+            slots = tl.load(
+                Table_ptr + table_row * TABLE_COLS.to(tl.int64) + safe,
+                mask=valid,
+                other=-1,
+            ).to(tl.int32)
+            out_val = tl.where(valid, slots, -1)
+            tl.store(Out_ptr + row64 * COLS + s_offs, out_val, mask=s_mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "ROWS",
+        "OUT_COLS",
+        "K_BLK",
+        "BLOCKS_STRIDE_R",
+        "TABLE_COLS",
+        "DENSE_LIMIT",
+        "PROGRAMS",
+    ]
+)
+def _qsa_l2p_blocks_sparse_only_pass(
+    Blocks_ptr,
+    SeqIds_ptr,
+    SeqLens_ptr,
+    QueryPos_ptr,
+    ReqPool_ptr,
+    Table_ptr,
+    Out_ptr,
+    ROWS,
+    OUT_COLS,
+    K_BLK,
+    BLOCKS_STRIDE_R,
+    TABLE_COLS,
+    DENSE_LIMIT,
+    PROGRAMS,
+    RATIO: tl.constexpr,
+    TAIL_PAD: tl.constexpr,
+    USE_REQ_POOL: tl.constexpr,
+    B_TILE: tl.constexpr,
+):
+    """Fused block-expansion + physical-slot lookup for sparse rows (> DENSE_LIMIT).
+
+    Loads B_TILE contiguous block IDs per tile and stores each intra-block offset r
+    contiguously (exact same multiset of physical slots for attention, zero gather on
+    Blocks_ptr, zero regression at R=128 long contexts).
+    """
+    BLOCK_S: tl.constexpr = B_TILE * RATIO
+    pid = tl.program_id(0)
+    tiles_per_row = tl.cdiv(OUT_COLS, BLOCK_S)
+    total_tiles = ROWS * tiles_per_row
+    b_base = tl.arange(0, B_TILE)
+    t_base = tl.arange(0, TAIL_PAD)
+    main_cols = K_BLK * RATIO
+    for tile in range(pid, total_tiles, PROGRAMS):
+        row = tile // tiles_per_row
+        s_tile = tile - row * tiles_per_row
+        row64 = row.to(tl.int64)
+        s0 = s_tile * BLOCK_S
+        seq_id = tl.load(SeqIds_ptr + row64).to(tl.int64)
+        row_len = tl.load(SeqLens_ptr + seq_id).to(tl.int32)
+        if (row_len > DENSE_LIMIT) | (row_len > TABLE_COLS):
+            if USE_REQ_POOL:
+                table_row = tl.load(ReqPool_ptr + seq_id).to(tl.int64)
+            else:
+                table_row = seq_id
+            table_base = Table_ptr + table_row * TABLE_COLS.to(tl.int64)
+            out_base = Out_ptr + row64 * OUT_COLS
+            if s0 < main_cols:
+                b0 = s0 // RATIO
+                n_blk = tl.minimum(K_BLK - b0, B_TILE)
+                b_offs = b0 + b_base
+                b_mask = b_base < n_blk
+                blk_id = tl.load(
+                    Blocks_ptr + row64 * BLOCKS_STRIDE_R + b_offs.to(tl.int64),
+                    mask=b_mask,
+                    other=-1,
+                ).to(tl.int32)
+                for r in tl.static_range(RATIO):
+                    tok = tl.where(blk_id >= 0, blk_id * RATIO + r, -1)
+                    valid = b_mask & (tok >= 0) & (tok < row_len)
+                    safe = tl.minimum(tl.maximum(tok, 0), TABLE_COLS - 1).to(tl.int64)
+                    slots = tl.load(
+                        table_base + safe,
+                        mask=valid,
+                        other=-1,
+                    ).to(tl.int32)
+                    tl.store(
+                        out_base + s0 + r * n_blk + b_base,
+                        tl.where(valid, slots, -1),
+                        mask=b_mask,
+                    )
+            if s0 + BLOCK_S > main_cols:
+                qpos = tl.load(QueryPos_ptr + row64).to(tl.int32)
+                vis = tl.minimum(qpos + 1, row_len)
+                tail_start = (vis // RATIO) * RATIO
+                tail_count = tl.maximum(vis - tail_start, 0)
+                t_mask = t_base < (OUT_COLS - main_cols)
+                tok = tl.where(t_base < tail_count, tail_start + t_base, -1)
+                valid = t_mask & (tok >= 0) & (tok < row_len)
+                safe = tl.minimum(tl.maximum(tok, 0), TABLE_COLS - 1).to(tl.int64)
+                slots = tl.load(
+                    table_base + safe,
+                    mask=valid,
+                    other=-1,
+                ).to(tl.int32)
+                tl.store(
+                    out_base + main_cols + t_base,
+                    tl.where(valid, slots, -1),
+                    mask=t_mask,
+                )
+
+
 def qsa_logical_to_physical(
     logical_indices: torch.Tensor,
     sequence_ids: torch.Tensor,
     sequence_lengths: torch.Tensor,
     table: torch.Tensor,
     row_req_pool_indices: Optional[torch.Tensor] = None,
+    query_positions: Optional[torch.Tensor] = None,
+    dense_prefix_limit: int = 0,
+    block_compress_ratio: int = 1,
 ) -> torch.Tensor:
     if logical_indices.device.type != "npu":
         raise ValueError(
@@ -618,7 +937,12 @@ def qsa_logical_to_physical(
     if use_req_pool and not row_req_pool_indices.is_contiguous():
         row_req_pool_indices = row_req_pool_indices.contiguous()
 
-    rows, cols = logical_indices.shape
+    ratio = int(block_compress_ratio)
+    if ratio < 1:
+        raise ValueError(f"block_compress_ratio must be >= 1, got {ratio}")
+
+    rows, in_cols = logical_indices.shape
+    cols = in_cols * ratio + ratio - 1 if ratio > 1 else in_cols
     out = torch.empty((rows, cols), dtype=torch.int32, device=logical_indices.device)
     if rows == 0 or cols == 0:
         return out
@@ -628,6 +952,115 @@ def qsa_logical_to_physical(
         return out
 
     cores = _vector_cores(logical_indices.device.index or 0)
+    is_arch22 = get_hardware().generation == Generation.ARCH22
+    if (
+        ratio > 1
+        and query_positions is not None
+        and query_positions.numel() >= rows
+        and (is_arch22 or dense_prefix_limit > 0)
+    ):
+        qpos = query_positions[:rows]
+        if not qpos.is_contiguous():
+            qpos = qpos.contiguous()
+        eff_dense_limit = dense_prefix_limit if dense_prefix_limit > 0 else 0
+        b_tile = 128
+        block_s = b_tile * ratio
+        dense_block_s = 512 if is_arch22 else (512 if cols <= 1024 else 1024)
+        req_arg = row_req_pool_indices if use_req_pool else sequence_ids
+        if eff_dense_limit > 0:
+            dense_tiles = triton.cdiv(cols, dense_block_s)
+            dense_progs = min(rows * dense_tiles, cores)
+            _qsa_l2p_dense_prefix_pass[(dense_progs,)](
+                sequence_ids,
+                sequence_lengths,
+                qpos,
+                req_arg,
+                table,
+                out,
+                rows,
+                cols,
+                table_cols,
+                eff_dense_limit,
+                dense_progs,
+                USE_REQ_POOL=use_req_pool,
+                BLOCK_S=dense_block_s,
+            )
+        sparse_tiles = triton.cdiv(cols, block_s)
+        sparse_progs = min(rows * sparse_tiles, cores)
+        tail_pad = triton.next_power_of_2(ratio)
+        _qsa_l2p_blocks_sparse_only_pass[(sparse_progs,)](
+            logical_indices,
+            sequence_ids,
+            sequence_lengths,
+            qpos,
+            req_arg,
+            table,
+            out,
+            rows,
+            cols,
+            in_cols,
+            logical_indices.stride(0),
+            table_cols,
+            eff_dense_limit,
+            sparse_progs,
+            RATIO=ratio,
+            TAIL_PAD=tail_pad,
+            USE_REQ_POOL=use_req_pool,
+            B_TILE=b_tile,
+        )
+        return out
+
+    if ratio > 1:
+        raise ValueError(
+            "block_compress_ratio > 1 requires query_positions with length >= rows"
+        )
+
+    if (
+        is_arch22
+        and query_positions is not None
+        and dense_prefix_limit > 0
+        and query_positions.numel() >= rows
+    ):
+        qpos = query_positions[:rows]
+        if not qpos.is_contiguous():
+            qpos = qpos.contiguous()
+        block_s = 512
+        tiles_per_row = triton.cdiv(cols, block_s)
+        programs = min(rows * tiles_per_row, cores)
+        req_arg = row_req_pool_indices if use_req_pool else sequence_ids
+        _qsa_l2p_dense_prefix_pass[(programs,)](
+            sequence_ids,
+            sequence_lengths,
+            qpos,
+            req_arg,
+            table,
+            out,
+            rows,
+            cols,
+            table_cols,
+            dense_prefix_limit,
+            programs,
+            USE_REQ_POOL=use_req_pool,
+            BLOCK_S=block_s,
+        )
+        _qsa_l2p_sparse_only_pass[(programs,)](
+            logical_indices,
+            sequence_ids,
+            sequence_lengths,
+            req_arg,
+            table,
+            out,
+            rows,
+            cols,
+            logical_indices.stride(0),
+            table_cols,
+            dense_prefix_limit,
+            programs,
+            USE_REQ_POOL=use_req_pool,
+            BLOCK_S=block_s,
+        )
+        return out
+
     block_s = 512 if cols <= 1024 else 1024
     tiles_per_row = triton.cdiv(cols, block_s)
     programs = min(rows * tiles_per_row, cores)
