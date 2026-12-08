@@ -18,11 +18,15 @@ import triton.language as tl
 from sgl_kernel_npu.implementation.triton.utils.triton_utils import (
     get_device_properties,
 )
+from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
 
-# 8192 FP32 elements or 16384 BF16/FP16 elements = 32 KB per input tile, the
-# largest tile that leaves room for the double buffer in UB.
+# 8192 FP32 elements or 16384 BF16/FP16 elements = 32 KB per input tile on
+# arch35 (256 KB UB); arch22 has 192 KB UB where TILE=8192 FP32 overflows by
+# ~2 KB with multi-buffering, so halve the tile there.
 _TILE_FP32 = 8192
 _TILE_16BIT = 16384
+_TILE_FP32_ARCH22 = 4096
+_TILE_16BIT_ARCH22 = 8192
 
 
 @triton.jit
@@ -75,7 +79,11 @@ def row_argmax(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty(rows, dtype=torch.int64, device=x.device)
     if rows == 0:
         return out
-    tile = _TILE_FP32 if x.dtype == torch.float32 else _TILE_16BIT
+    is_arch35 = get_hardware().generation == Generation.ARCH35
+    if x.dtype == torch.float32:
+        tile = _TILE_FP32 if is_arch35 else _TILE_FP32_ARCH22
+    else:
+        tile = _TILE_16BIT if is_arch35 else _TILE_16BIT_ARCH22
     _, num_vectorcore = get_device_properties()
     grid = (min(num_vectorcore, rows),)
     _row_argmax_kernel[grid](
