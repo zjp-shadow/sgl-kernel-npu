@@ -43,6 +43,7 @@ def _vector_cores(device_index: int) -> int:
         "POS_STRIDE",
         "QK_STRIDE_R",
         "K_BUF_STRIDE_R",
+        "HEAD_DIM_RT",
         "EPS",
         "PROGRAMS",
     ]
@@ -61,12 +62,14 @@ def _qsa_index_q_prep_kernel(
     POS_STRIDE,
     QK_STRIDE_R,
     K_BUF_STRIDE_R,
+    HEAD_DIM_RT,
     EPS,
     PROGRAMS,
     NUM_AXES: tl.constexpr,
     NUM_Q_HEADS: tl.constexpr,
     Q_HEADS_PADDED: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    HEAD_PAD: tl.constexpr,
     ROTARY_DIM: tl.constexpr,
     HALF: tl.constexpr,
     HALF_PAD: tl.constexpr,
@@ -75,6 +78,8 @@ def _qsa_index_q_prep_kernel(
     IS_NEOX: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    d_offs = tl.arange(0, HEAD_PAD)
+    d_mask = d_offs < HEAD_DIM
     r_offs = tl.arange(0, HALF_PAD)
     r_mask = r_offs < HALF
     if IS_NEOX:
@@ -115,16 +120,11 @@ def _qsa_index_q_prep_kernel(
         tl.store(RopeBuf_ptr + loc * 3 + 1, pos1.to(rope_ty))
         tl.store(RopeBuf_ptr + loc * 3 + 2, pos2.to(rope_ty))
 
-        # Store raw token K into key_state_buffer[loc, :].
-        k_src = QK_ptr + tok64 * QK_STRIDE_R + NUM_Q_HEADS * HEAD_DIM
+        # Store raw token K contiguously into key_state_buffer[loc, :].
+        k_src = QK_ptr + tok64 * QK_STRIDE_R + NUM_Q_HEADS * HEAD_DIM_RT
         k_dst = KeyBuf_ptr + loc * K_BUF_STRIDE_R
-        k0 = tl.load(k_src + off0, mask=r_mask, other=0.0)
-        k1 = tl.load(k_src + off1, mask=r_mask, other=0.0)
-        tl.store(k_dst + off0, k0, mask=r_mask)
-        tl.store(k_dst + off1, k1, mask=r_mask)
-        if TAIL > 0:
-            kt = tl.load(k_src + off_t, mask=t_mask, other=0.0)
-            tl.store(k_dst + off_t, kt, mask=t_mask)
+        k_vec = tl.load(k_src + d_offs, mask=d_mask, other=0.0)
+        tl.store(k_dst + d_offs, k_vec, mask=d_mask)
 
         # Gather cos/sin via contiguous 1D loads per axis (avoids indirect-stride
         # MLIR errors on Triton 3.2 / arch22 while remaining identical on arch35).
@@ -146,43 +146,41 @@ def _qsa_index_q_prep_kernel(
             )
             c_raw = tl.where(ax == 2, c2, c_raw)
             s_raw = tl.where(ax == 2, s2, s_raw)
-        c = c_raw.to(k0.dtype).to(tl.float32)
-        s = s_raw.to(k0.dtype).to(tl.float32)
+        c = c_raw.to(k_vec.dtype).to(tl.float32)
+        s = s_raw.to(k_vec.dtype).to(tl.float32)
 
         for h in range(NUM_Q_HEADS):
-            q_src = QK_ptr + tok64 * QK_STRIDE_R + h * HEAD_DIM
-            q_dst = Q_out_ptr + (tok64 * Q_HEADS_PADDED + h) * HEAD_DIM
+            # Use runtime HEAD_DIM_RT so MLIR never folds h * HEAD_DIM into off1 (+1),
+            # avoiding Triton 3.2 InterleaveOptimization assertion failures on arch22.
+            q_src = QK_ptr + tok64 * QK_STRIDE_R + h * HEAD_DIM_RT
+            q_dst = Q_out_ptr + (tok64 * Q_HEADS_PADDED + h) * HEAD_DIM_RT
             x0 = tl.load(q_src + off0, mask=r_mask, other=0.0).to(tl.float32)
             x1 = tl.load(q_src + off1, mask=r_mask, other=0.0).to(tl.float32)
             ss = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
             if TAIL > 0:
                 xt = tl.load(q_src + off_t, mask=t_mask, other=0.0).to(tl.float32)
                 ss = ss + tl.sum(xt * xt, axis=0)
-            inv_rms = tl.rsqrt(ss * inv_d + EPS)
-            y0 = (x0 * inv_rms * w0).to(k0.dtype).to(tl.float32)
-            y1 = (x1 * inv_rms * w1).to(k0.dtype).to(tl.float32)
+            inv_rms = 1.0 / tl.sqrt(ss * inv_d + EPS)
+            y0 = (x0 * inv_rms * w0).to(k_vec.dtype).to(tl.float32)
+            y1 = (x1 * inv_rms * w1).to(k_vec.dtype).to(tl.float32)
             o0 = (
-                (y0 * c).to(k0.dtype).to(tl.float32)
-                - (y1 * s).to(k0.dtype).to(tl.float32)
-            ).to(k0.dtype)
+                (y0 * c).to(k_vec.dtype).to(tl.float32)
+                - (y1 * s).to(k_vec.dtype).to(tl.float32)
+            ).to(k_vec.dtype)
             o1 = (
-                (y1 * c).to(k0.dtype).to(tl.float32)
-                + (y0 * s).to(k0.dtype).to(tl.float32)
-            ).to(k0.dtype)
+                (y1 * c).to(k_vec.dtype).to(tl.float32)
+                + (y0 * s).to(k_vec.dtype).to(tl.float32)
+            ).to(k_vec.dtype)
             tl.store(q_dst + off0, o0.to(Q_out_ptr.dtype.element_ty), mask=r_mask)
             tl.store(q_dst + off1, o1.to(Q_out_ptr.dtype.element_ty), mask=r_mask)
             if TAIL > 0:
-                ot = (xt * inv_rms * wt).to(k0.dtype)
+                ot = (xt * inv_rms * wt).to(k_vec.dtype)
                 tl.store(q_dst + off_t, ot.to(Q_out_ptr.dtype.element_ty), mask=t_mask)
 
         for h in range(NUM_Q_HEADS, Q_HEADS_PADDED):
-            q_dst = Q_out_ptr + (tok64 * Q_HEADS_PADDED + h) * HEAD_DIM
-            z_r = tl.zeros([HALF_PAD], dtype=Q_out_ptr.dtype.element_ty)
-            tl.store(q_dst + off0, z_r, mask=r_mask)
-            tl.store(q_dst + off1, z_r, mask=r_mask)
-            if TAIL > 0:
-                z_t = tl.zeros([TAIL_PAD], dtype=Q_out_ptr.dtype.element_ty)
-                tl.store(q_dst + off_t, z_t, mask=t_mask)
+            q_dst = Q_out_ptr + (tok64 * Q_HEADS_PADDED + h) * HEAD_DIM_RT
+            z_d = tl.zeros([HEAD_PAD], dtype=Q_out_ptr.dtype.element_ty)
+            tl.store(q_dst + d_offs, z_d, mask=d_mask)
 
 
 @triton.jit(
@@ -275,7 +273,7 @@ def _qsa_index_k_compress_kernel(
         if TAIL > 0:
             mt = (acc_t * inv_r).to(compute_dtype).to(tl.float32)
             ss = ss + tl.sum(mt * mt, axis=0)
-        inv_rms = tl.rsqrt(ss * inv_d + EPS)
+        inv_rms = 1.0 / tl.sqrt(ss * inv_d + EPS)
 
         y0 = (m0 * inv_rms * w0).to(compute_dtype).to(tl.float32)
         y1 = (m1 * inv_rms * w1).to(compute_dtype).to(tl.float32)
@@ -540,6 +538,7 @@ def qsa_index_q_norm_rope_store(
 
     half = rotary_dim // 2
     tail = head_dim - rotary_dim
+    head_pad = triton.next_power_of_2(head_dim)
     half_pad = triton.next_power_of_2(half)
     tail_pad = triton.next_power_of_2(max(tail, 1))
     cores = _vector_cores(qk.device.index or 0)
@@ -560,12 +559,14 @@ def qsa_index_q_norm_rope_store(
         pos_stride,
         qk.stride(0),
         key_state_buffer.stride(0),
+        head_dim,
         float(eps),
         programs,
         NUM_AXES=num_axes,
         NUM_Q_HEADS=num_q_heads,
         Q_HEADS_PADDED=q_heads_padded,
         HEAD_DIM=head_dim,
+        HEAD_PAD=head_pad,
         ROTARY_DIM=rotary_dim,
         HALF=half,
         HALF_PAD=half_pad,
