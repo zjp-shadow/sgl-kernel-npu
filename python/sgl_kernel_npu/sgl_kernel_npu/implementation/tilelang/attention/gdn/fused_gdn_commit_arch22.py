@@ -51,7 +51,7 @@ def _build_gdn_commit_arch22_jit(
         ):
             with T.Kernel(num_cores, is_npu=True) as (cid, _):
                 s_orig_f32 = T.alloc_ub((_TILE_V, _D), "float32")
-                s_out_f32 = T.alloc_ub((_TILE_V, _D), "float32")
+                s_out_f32 = T.alloc_ub((_TILE_V if has_track else 1, _D), "float32")
                 tmp_2d = T.alloc_ub((_TILE_V, _D), "float32")
                 k_brc = T.alloc_ub((_TILE_V, _D), "float32")
                 s_bf16 = T.alloc_ub((_TILE_V, _D), "bfloat16")
@@ -60,6 +60,12 @@ def _build_gdn_commit_arch22_jit(
                 v_1d_bf16 = T.alloc_ub((1, _D), "bfloat16")
                 k_1d_f32 = T.alloc_ub((1, _D), "float32")
                 v_1d_f32 = T.alloc_ub((1, _D), "float32")
+                k_all = T.alloc_ub((k_ver, _D), "float32")
+                v_all = T.alloc_ub((k_ver, _D), "float32")
+                g_all = T.alloc_ub((k_ver, 1), "float32")
+                dec_main_arr = T.alloc_ub((k_ver, 1), "float32")
+                dec_trk_arr = T.alloc_ub((k_ver, 1), "float32")
+                eg_trk_1 = T.alloc_ub((1, 1), "float32")
                 v_tile = T.alloc_ub((_TILE_V, 1), "float32")
                 sc_1 = T.alloc_ub((1, 1), "float32")
 
@@ -78,7 +84,6 @@ def _build_gdn_commit_arch22_jit(
                         last_step = last_steps[b]
 
                         if (dst_slot >= 0) and (last_step >= 0) and (last_step < k_ver):
-                            do_main = True
                             trk_slot = track_slots[b]
                             trk_step = track_steps[b]
                             do_trk = (
@@ -88,67 +93,72 @@ def _build_gdn_commit_arch22_jit(
                                 and (trk_step < k_ver)
                             )
 
-                            if do_main:
-                                for tv in T.serial(_NUM_TILES_V):
-                                    row0 = tv * _TILE_V
+                            # Hoist per-step K/V/G loads & exp decays once per (layer, b, hv)
+                            for t in T.serial(k_ver):
+                                T.copy(rec_k_all[layer, b, t, hk, 0], k_1d_bf16)
+                                T.npuir_cast(k_1d_bf16, k_1d_f32)
+                                T.copy(k_1d_f32, k_all[t, 0])
+
+                                T.copy(rec_v_all[layer, b, t, hv, 0], v_1d_bf16)
+                                T.npuir_cast(v_1d_bf16, v_1d_f32)
+                                T.copy(v_1d_f32, v_all[t, 0])
+
+                                g_all[t, 0] = rec_g_all[layer, b, t, hv]
+
+                            g_last = g_all[last_step, 0]
+                            sc_1[0, 0] = g_last
+                            T.npuir_exp(sc_1, sc_1)
+                            eg_main = sc_1[0, 0]
+                            for t in T.serial(last_step + 1):
+                                sc_1[0, 0] = g_last - g_all[t, 0]
+                                T.npuir_exp(sc_1, sc_1)
+                                dec_main_arr[t, 0] = sc_1[0, 0]
+
+                            if do_trk:
+                                g_trk = g_all[trk_step, 0]
+                                sc_1[0, 0] = g_trk
+                                T.npuir_exp(sc_1, sc_1)
+                                eg_trk_1[0, 0] = sc_1[0, 0]
+                                for t in T.serial(trk_step + 1):
+                                    sc_1[0, 0] = g_trk - g_all[t, 0]
+                                    T.npuir_exp(sc_1, sc_1)
+                                    dec_trk_arr[t, 0] = sc_1[0, 0]
+
+                            for tv in T.serial(_NUM_TILES_V):
+                                row0 = tv * _TILE_V
+                                if ssm_dtype == "bfloat16":
+                                    T.copy(ssm_states_all[layer, dst_slot, hv, row0, 0], s_bf16)
+                                    T.npuir_cast(s_bf16, s_orig_f32)
+                                else:
+                                    T.copy(ssm_states_all[layer, dst_slot, hv, row0, 0], s_orig_f32)
+
+                                if has_track:
+                                    T.npuir_mul(s_orig_f32, eg_main, s_out_f32)
+                                    for t in T.serial(last_step + 1):
+                                        dec_t = dec_main_arr[t, 0]
+                                        T.copy(k_all[t, 0], k_1d_f32)
+                                        T.npuir_brc(k_1d_f32, k_brc)
+                                        T.copy(v_all[t, row0 : row0 + _TILE_V], v_tile)
+                                        T.npuir_mul(v_tile, dec_t, v_tile)
+                                        T.npuir_brc(v_tile, tmp_2d)
+                                        T.npuir_mul(tmp_2d, k_brc, tmp_2d)
+                                        T.npuir_add(s_out_f32, tmp_2d, s_out_f32)
+
                                     if ssm_dtype == "bfloat16":
-                                        T.copy(ssm_states_all[layer, dst_slot, hv, row0, 0], s_bf16)
-                                        T.npuir_cast(s_bf16, s_orig_f32)
+                                        T.npuir_cast(s_out_f32, s_bf16)
+                                        T.copy(s_bf16, ssm_states_all[layer, dst_slot, hv, row0, 0])
                                     else:
-                                        T.copy(ssm_states_all[layer, dst_slot, hv, row0, 0], s_orig_f32)
-
-                                    if do_main:
-                                        g_last = rec_g_all[layer, b, last_step, hv]
-                                        sc_1[0, 0] = g_last
-                                        T.npuir_exp(sc_1, sc_1)
-                                        eg_main = sc_1[0, 0]
-                                        T.npuir_mul(s_orig_f32, eg_main, s_out_f32)
-
-                                        for t in T.serial(last_step + 1):
-                                            g_t = rec_g_all[layer, b, t, hv]
-                                            sc_1[0, 0] = g_last - g_t
-                                            T.npuir_exp(sc_1, sc_1)
-                                            dec_t = sc_1[0, 0]
-
-                                            T.copy(rec_k_all[layer, b, t, hk, 0], k_1d_bf16)
-                                            T.npuir_cast(k_1d_bf16, k_1d_f32)
-                                            T.npuir_brc(k_1d_f32, k_brc)
-
-                                            T.copy(rec_v_all[layer, b, t, hv, 0], v_1d_bf16)
-                                            T.npuir_cast(v_1d_bf16, v_1d_f32)
-                                            T.npuir_mul(v_1d_f32, dec_t, v_1d_f32)
-                                            T.copy(v_1d_f32[0, row0 : row0 + _TILE_V], v_tile)
-                                            T.npuir_brc(v_tile, tmp_2d)
-                                            T.npuir_mul(tmp_2d, k_brc, tmp_2d)
-                                            T.npuir_add(s_out_f32, tmp_2d, s_out_f32)
-
-                                        if ssm_dtype == "bfloat16":
-                                            T.npuir_cast(s_out_f32, s_bf16)
-                                            T.copy(s_bf16, ssm_states_all[layer, dst_slot, hv, row0, 0])
-                                        else:
-                                            T.copy(s_out_f32, ssm_states_all[layer, dst_slot, hv, row0, 0])
+                                        T.copy(s_out_f32, ssm_states_all[layer, dst_slot, hv, row0, 0])
 
                                     if do_trk:
-                                        g_trk = rec_g_all[layer, b, trk_step, hv]
-                                        sc_1[0, 0] = g_trk
-                                        T.npuir_exp(sc_1, sc_1)
-                                        eg_trk = sc_1[0, 0]
-                                        T.npuir_mul(s_orig_f32, eg_trk, s_out_f32)
-
+                                        eg_trk_val = eg_trk_1[0, 0]
+                                        T.npuir_mul(s_orig_f32, eg_trk_val, s_out_f32)
                                         for t in T.serial(trk_step + 1):
-                                            g_t = rec_g_all[layer, b, t, hv]
-                                            sc_1[0, 0] = g_trk - g_t
-                                            T.npuir_exp(sc_1, sc_1)
-                                            dec_t = sc_1[0, 0]
-
-                                            T.copy(rec_k_all[layer, b, t, hk, 0], k_1d_bf16)
-                                            T.npuir_cast(k_1d_bf16, k_1d_f32)
+                                            dec_t = dec_trk_arr[t, 0]
+                                            T.copy(k_all[t, 0], k_1d_f32)
                                             T.npuir_brc(k_1d_f32, k_brc)
-
-                                            T.copy(rec_v_all[layer, b, t, hv, 0], v_1d_bf16)
-                                            T.npuir_cast(v_1d_bf16, v_1d_f32)
-                                            T.npuir_mul(v_1d_f32, dec_t, v_1d_f32)
-                                            T.copy(v_1d_f32[0, row0 : row0 + _TILE_V], v_tile)
+                                            T.copy(v_all[t, row0 : row0 + _TILE_V], v_tile)
+                                            T.npuir_mul(v_tile, dec_t, v_tile)
                                             T.npuir_brc(v_tile, tmp_2d)
                                             T.npuir_mul(tmp_2d, k_brc, tmp_2d)
                                             T.npuir_add(s_out_f32, tmp_2d, s_out_f32)
@@ -158,6 +168,23 @@ def _build_gdn_commit_arch22_jit(
                                             T.copy(s_bf16, ssm_states_all[layer, trk_slot, hv, row0, 0])
                                         else:
                                             T.copy(s_out_f32, ssm_states_all[layer, trk_slot, hv, row0, 0])
+                                else:
+                                    T.npuir_mul(s_orig_f32, eg_main, s_orig_f32)
+                                    for t in T.serial(last_step + 1):
+                                        dec_t = dec_main_arr[t, 0]
+                                        T.copy(k_all[t, 0], k_1d_f32)
+                                        T.npuir_brc(k_1d_f32, k_brc)
+                                        T.copy(v_all[t, row0 : row0 + _TILE_V], v_tile)
+                                        T.npuir_mul(v_tile, dec_t, v_tile)
+                                        T.npuir_brc(v_tile, tmp_2d)
+                                        T.npuir_mul(tmp_2d, k_brc, tmp_2d)
+                                        T.npuir_add(s_orig_f32, tmp_2d, s_orig_f32)
+
+                                    if ssm_dtype == "bfloat16":
+                                        T.npuir_cast(s_orig_f32, s_bf16)
+                                        T.copy(s_bf16, ssm_states_all[layer, dst_slot, hv, row0, 0])
+                                    else:
+                                        T.copy(s_orig_f32, ssm_states_all[layer, dst_slot, hv, row0, 0])
 
         return main
 

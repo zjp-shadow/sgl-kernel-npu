@@ -9,7 +9,7 @@ import torch
 
 from ...utils.generation import Generation
 from ...utils.registry import get_impl_by_name, register_impl, register_operator
-from ...utils.tilelang_utils import tilelang_available
+from ...utils.tilelang_utils import tilelang_available, tilelang_npuir_available
 
 _tilelang_mod = None
 _triton_fn = None
@@ -223,7 +223,7 @@ def _auto_arch22_impl(
             track_steps=track_steps,
         )
     ):
-        from ...implementation.tilelang.attention.gdn.fused_gdn_commit_arch22 import (
+        from ....implementation.tilelang.attention.gdn.fused_gdn_commit_arch22 import (
             fused_gdn_commit_arch22,
         )
 
@@ -264,7 +264,7 @@ def _tilelang_arch22_impl(
     track_slots=None,
     track_steps=None,
 ):
-    from ...implementation.tilelang.attention.gdn.fused_gdn_commit_arch22 import (
+    from ....implementation.tilelang.attention.gdn.fused_gdn_commit_arch22 import (
         fused_gdn_commit_arch22,
     )
 
