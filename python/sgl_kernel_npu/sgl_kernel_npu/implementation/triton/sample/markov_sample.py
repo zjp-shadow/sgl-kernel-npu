@@ -13,7 +13,22 @@ import triton.language as tl
 from sgl_kernel_npu.implementation.triton.utils.triton_utils import (
     get_device_properties,
 )
+from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
 from triton.language.extra import libdevice
+
+
+@functools.lru_cache(maxsize=None)
+def _arch35_bishengir_opts(*items):
+    if get_hardware().generation != Generation.ARCH35:
+        return {}
+    try:
+        from triton.backends.ascend.compiler import NPUOptions
+
+        fields = NPUOptions.__dataclass_fields__
+    except Exception:
+        return {}
+    return {k: v for k, v in items if (f := fields.get(k)) is not None and f.init}
+
 
 # A 1024-word tile keeps the live Philox and reduction vectors within UB.
 _BLOCK = 1024
@@ -265,6 +280,11 @@ def _launch_partial(
         softcap is not None,
         vocab_limit is not None,
         num_warps=1,
+        **_arch35_bishengir_opts(
+            ("vf_fusion_mode", "all-op"),
+            ("enable_auto_vectorize_v2", True),
+            ("hfusion_enable_multiple_consumer_fusion", True),
+        ),
     )
     return partial.view(rows, parts * 2)
 
