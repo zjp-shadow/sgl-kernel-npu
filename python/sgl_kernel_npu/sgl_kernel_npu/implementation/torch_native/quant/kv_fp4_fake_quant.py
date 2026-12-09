@@ -20,15 +20,8 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     blocks = x.float().unflatten(-1, (-1, 16))
     amax = blocks.abs().amax(dim=-1, keepdim=True)
     scale = (amax * (1.0 / FP4_MAX)).clamp(min=2.0**-9, max=FP8_MAX)
-    try:
-        scale = scale.to(torch.float8_e4m3fn).float()
-    except RuntimeError:
-        # CANN 8.5 / Ascend 910B lacks native float8_e4m3fn; use exact IEEE RNE in FP32/int32.
-        s_sub = torch.round(scale * 512.0) * (1.0 / 512.0)
-        bits = scale.view(torch.int32)
-        round_inc = 0x7FFFF + ((bits >> 20) & 1)
-        s_norm = ((bits + round_inc) & (-0x100000)).view(torch.float32)
-        scale = torch.where(scale < 0.015625, s_sub, s_norm)
+    # Ascend A2/A3 (arch22) lacks native NPU float8_e4m3fn cast; round scales on CPU.
+    scale = scale.cpu().to(torch.float8_e4m3fn).float().to(x.device)
     scaled = (blocks / scale).clamp(-FP4_MAX, FP4_MAX)
     deq = _round_fp4(scaled) * scale
     return deq.flatten(-2).to(x.dtype)
